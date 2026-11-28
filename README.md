@@ -37,7 +37,7 @@ production server. You use it at your own risk.
 
 ## Build and run
 
-Requires Rust ≥ 1.99 (edition 2024). Linux and macOS.
+Requires Rust ≥ 1.100 (edition 2024). Linux and macOS.
 
 ```sh
 cargo build --release
