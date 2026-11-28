@@ -2,16 +2,17 @@
 
 ## Tested versions
 
-All live tests (`tests/run-live.sh`, `real` included) passed on 2026-11-09 on fresh
+All live tests (`tests/run-live.sh`, `real` included) passed on 2026-11-28 on fresh
 containers of `quay.io/pulp/pulp:latest`:
 
 | Component                             | Version                                             |
 | ------------------------------------- | --------------------------------------------------- |
-| pulpcore, pulp_file                   | 3.123.1                                             |
+| pulpcore                              | 3.125.0                                             |
+| pulp_file                             | 1.16.0                                              |
 | pulp_rpm                              | 3.39.5                                              |
 | pulp_deb                              | 3.11.1                                              |
-| PostgreSQL (optional shared database) | 16.15 (`docker.io/library/postgres:16`), sqlx 0.9.0 |
-| Client OS                             | Fedora 44 (Linux 7.2), Rust 1.99.1                  |
+| PostgreSQL (optional shared database) | 16.16 (`docker.io/library/postgres:16`), sqlx 0.9.1 |
+| Client OS                             | Fedora 44 (Linux 7.3), Rust 1.100.0                 |
 
 On 2026-11-09, all live scenarios, `real` included (Debian `main`, Rocky 9 BaseOS and
 AppStream), passed on fresh containers of these images: 685 unit, 53 mock HTTP, 162 live
