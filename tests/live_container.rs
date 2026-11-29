@@ -373,3 +373,60 @@ async fn namespace_delete_names_everything_it_deletes() {
     assert!(row(&app, "name", &other).is_some(), "the namespace {other} stays");
     cleanup(&c, &[other_ns["pulp_href"].as_str().unwrap()]).await;
 }
+
+/// Compare, Repair and Delete of container versions through the TUI. The pushed distribution follows its repository,
+/// so Pulp refuses the delete of the latest version and the TUI says why; an older version goes after the typed confirm.
+#[tokio::test]
+async fn container_versions_compare_repair_and_delete_through_the_tui() {
+    if !live_enabled() {
+        return;
+    }
+    let c = client();
+    let (mut app, mut rx) = app().await;
+    if !app.conn.as_ref().unwrap().caps.supports(Feature::Container) {
+        eprintln!("skipping: the server has no pulp_container plugin");
+        return;
+    }
+    let prefix = unique("it-ctr-ver");
+    let path = format!("{prefix}/v");
+    push(PULP1, 1, &path, "1");
+    push(PULP1, 2, &path, "2");
+    let repo = pushed(&c, &path).await["repository"].as_str().unwrap().to_string();
+    open_list(&mut app, &mut rx, Kind::Versions(Some((repo.clone(), path.clone()))), "").await;
+    let numbered: Vec<Value> = app.list.items.iter().filter(|v| v["number"].as_u64().is_some_and(|n| n > 0)).cloned().collect();
+    assert!(numbered.len() >= 2, "a push makes a version per image: {numbered:?}");
+    let (newest, oldest) = (numbered[0].clone(), numbered[numbered.len() - 1].clone());
+    assert_eq!(newest["pulp_href"], latest(&c, &repo).await.as_str(), "newest first");
+    let oldest_href = oldest["pulp_href"].as_str().unwrap().to_string();
+
+    app.list.marked = [oldest_href.clone()].into();
+    run(&mut app, Act::Compare, newest.clone());
+    settle(&mut app, &mut rx).await;
+    let Some(Modal::Text { lines, .. }) = app.modal.take() else { panic!("no comparison: {:?}", texts(&app)) };
+    assert!(lines.contains(&"+ tag 2".to_string()), "{lines:?}");
+
+    run(&mut app, Act::Repair, newest.clone());
+    fill(&mut app, &[]);
+    settle(&mut app, &mut rx).await;
+    yes(&mut app);
+    settle_tasks(&mut app, &mut rx).await;
+    assert!(texts(&app).iter().any(|t| t.ends_with("0 missing, 0 corrupt, 0 repaired")), "{:?}", texts(&app));
+
+    run(&mut app, Act::Delete, newest.clone());
+    settle(&mut app, &mut rx).await;
+    let Some(Modal::Text { title, lines, .. }) = app.modal.take() else { panic!("no refusal: {:?}", texts(&app)) };
+    assert_eq!(title, format!("Cannot delete version {}", newest["number"]), "{lines:?}");
+    assert!(lines.iter().any(|l| l.contains("follows the repository; this is its latest version")), "{lines:?}");
+
+    run(&mut app, Act::Delete, oldest.clone());
+    settle(&mut app, &mut rx).await;
+    let (lines, typed) = yes(&mut app);
+    assert_eq!(typed.as_deref(), Some(pulp_tui::tui::kinds::short(&oldest_href).as_str()), "{lines:?}");
+    settle_tasks(&mut app, &mut rx).await;
+    assert!(gone(&c, &oldest_href).await, "the version is deleted");
+    assert!(app.list.marked.is_empty(), "its mark goes with it");
+
+    open_list(&mut app, &mut rx, Kind::Container(ContainerScreen::Namespaces), &prefix).await;
+    let ns = row(&app, "name", &prefix).unwrap_or_else(|| panic!("no namespace {prefix}: {:?}", app.list.items));
+    cleanup(&c, &[ns["pulp_href"].as_str().unwrap()]).await;
+}

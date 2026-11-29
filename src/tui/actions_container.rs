@@ -1,8 +1,8 @@
 //! pulp_container actions: the container screens and the container rows of the Versions screen.
 
 use super::actions::{
-    ap, caps, guard_options, read_guard_names, remote_fields, remote_policies, repo_body, retain_keep, retained_away, save_remote,
-    served_by, submit, tuning_fields, url_change_lines,
+    ap, caps, guard_options, read_guard_names, remote_fields, remote_policies, repair, repo_body, retain_keep, retained_away, save_remote,
+    served_by, submit, tuning_fields, url_change_lines, version_compare, version_delete_dialog,
 };
 use super::app::{App, Ctx};
 use super::form::{Field, FieldKind, Form, Source, format_labels, parse_labels};
@@ -523,9 +523,20 @@ async fn dist_delete_lines(ctx: &Ctx, kind: DistKind, href: &str) -> anyhow::Res
 }
 
 /// An action on a container row of `Kind::Versions`.
+/// A container version row: tags, compare, repair, delete. A container version is never a snapshot of a Content View,
+/// so Delete has no Content View check.
 pub fn version_action(app: &mut App, act: Act, item: Value) {
-    if act == Act::Content {
-        open_tags(app, s(&item, "pulp_href"));
+    let (href, number) = (s(&item, "pulp_href"), s(&item, "number"));
+    let Some(kind) = RepoKind::from_href(&href) else { return };
+    match act {
+        Act::Content => open_tags(app, href),
+        Act::Compare => version_compare(app, container::CONTENT_TYPES, |o| RepoKind::from_href(o).is_some(), href),
+        Act::Repair => repair(app, kind.version_repair(), href, number),
+        Act::Delete => app.job(format!("impact of deleting version {number}"), move |ctx| async move {
+            let by = container::version_protection(&ctx.client, &href).await?;
+            version_delete_dialog(number, href, None, by)
+        }),
+        _ => {}
     }
 }
 
@@ -1150,6 +1161,80 @@ mod tests {
     fn namespaces_have_no_edit() {
         assert_eq!(ContainerScreen::Namespaces.actions(), [Act::Create, Act::Delete, Act::ObjectRoles, Act::Inspect]);
         assert!(!ContainerScreen::Namespaces.actions().contains(&Act::Edit), "Pulp has no PATCH for a namespace");
+    }
+
+    fn version(n: u32) -> String {
+        format!("{API}repositories/container/container/1/versions/{n}/")
+    }
+
+    #[tokio::test]
+    async fn container_version_delete_names_the_distribution_that_follows_its_latest_version() {
+        let server = wiremock::MockServer::start().await;
+        let repo = format!("{API}repositories/container/container/1/");
+        get(&server, &repo, json!({ "latest_version_href": version(2) })).await;
+        let web = json!({ "pulp_href": "/d/1/", "name": "web", "base_path": "ns/web", "repository": repo });
+        get(&server, &format!("{API}distributions/container/container/"), page(json!([web]))).await;
+        let (mut app, mut rx) = connected(&server).await;
+        app.list.kind = Kind::Versions(None);
+        let delete =
+            |app: &mut crate::tui::app::App, n: u32| actions::run(app, Act::Delete, json!({ "pulp_href": version(n), "number": n }));
+
+        delete(&mut app, 2);
+        settle(&mut app, &mut rx).await;
+        let Some(Modal::Text { title, lines, .. }) = app.modal.take() else { panic!("no refusal") };
+        assert_eq!(title, "Cannot delete version 2");
+        assert!(lines.contains(&"  web (ns/web): follows the repository; this is its latest version".to_string()), "{lines:?}");
+
+        delete(&mut app, 1);
+        settle(&mut app, &mut rx).await;
+        let Some(Modal::Confirm { lines, typed, .. }) = app.modal.take() else { panic!("no confirm") };
+        let id = crate::tui::kinds::short(&version(1));
+        assert_eq!(lines[0], format!("Delete repository version 1 ({id})."));
+        assert_eq!(typed.as_deref(), Some(id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn container_compare_lists_the_tags_that_differ() {
+        use wiremock::matchers::{method, path, query_param};
+        let server = wiremock::MockServer::start().await;
+        let tags = |names: &[&str]| page(names.iter().map(|n| json!({ "pulp_href": format!("/t/{n}/"), "name": n })).collect());
+        for (n, names) in [(1, &["1"][..]), (2, &["1", "2"][..])] {
+            get(&server, &version(n), json!({ "pulp_href": version(n), "number": n, "content_summary": { "present": {} } })).await;
+            wiremock::Mock::given(method("GET"))
+                .and(path(format!("{API}content/container/tags/")))
+                .and(query_param("repository_version", version(n)))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(tags(names)))
+                .mount(&server)
+                .await;
+        }
+        for other in ["manifests", "blobs", "signatures"] {
+            get(&server, &format!("{API}content/container/{other}/"), page(json!([]))).await;
+        }
+        let (mut app, mut rx) = connected(&server).await;
+        app.list.kind = Kind::Versions(None);
+        app.list.marked = [version(1)].into();
+        actions::run(&mut app, Act::Compare, json!({ "pulp_href": version(2), "number": 2 }));
+        settle(&mut app, &mut rx).await;
+        let Some(Modal::Text { lines, .. }) = app.modal.take() else { panic!("no comparison") };
+        assert!(lines.contains(&"+ tag 2".to_string()), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("tag 1")), "{lines:?}");
+    }
+
+    #[tokio::test]
+    async fn container_repair_needs_the_container_repair_endpoint() {
+        let server = wiremock::MockServer::start().await;
+        let (mut app, _rx) = connected(&server).await;
+        let mut caps = Capabilities::default();
+        caps.paths.insert("repositories/".into());
+        app.conn.as_mut().unwrap().caps = caps.into();
+        app.list.kind = Kind::Versions(None);
+        actions::run(&mut app, Act::Repair, json!({ "pulp_href": version(1), "number": 1 }));
+        assert!(app.modal.is_none());
+        let last = app.notices.back().map(|n| n.text.clone());
+        assert_eq!(
+            last.as_deref(),
+            Some("not supported by this server: repository version repair ({container_container_repository_version_href}repair/)")
+        );
     }
 
     #[test]

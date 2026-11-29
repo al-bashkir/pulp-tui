@@ -7,7 +7,7 @@ use super::kinds::{Act, Kind, s, short};
 use crate::config::{AuthMethod, Database, LOCAL_DATABASE, Profile};
 use crate::filters::{FilterRule, Selector, filter_help, parse_rules};
 use crate::pulp::client::Page;
-use crate::pulp::models::{Distribution, Publication, RepoVersion, TASK_FINAL_STATES, Task, TaskGroup};
+use crate::pulp::models::{ContentType, Distribution, Publication, RepoVersion, TASK_FINAL_STATES, Task, TaskGroup};
 use crate::pulp::ops::{self, repo_of_version, version_number};
 use crate::pulp::{Capabilities, Feature, Mutation, PulpClient, PulpError, RepoType, deb, file, rpm};
 use crate::store::Store;
@@ -368,8 +368,17 @@ async fn latest_goes(ctx: &Ctx, r: &Value, versions: usize) -> anyhow::Result<Op
     let latest = r["latest_version_href"].as_str().filter(|v| version_number(v) > 0);
     let retain = r["retain_repo_versions"].as_u64().filter(|k| *k as usize <= versions);
     let (Some(v), Some(k)) = (latest, retain) else { return Ok(None) };
-    let t = RepoType::from_href(v).ok_or_else(|| anyhow!("unknown repository type: {v}"))?;
-    Ok(ops::version_protection(&ctx.client, &ctx.caps, t, v).await?.1.is_empty().then_some(k))
+    Ok(protectors(ctx, v).await?.is_empty().then_some(k))
+}
+
+/// The distributions that protect `version`: `ops::version_protection` for a `RepoType`, `container::version_protection`
+/// for a container version.
+pub(super) async fn protectors(ctx: &Ctx, version: &str) -> anyhow::Result<Vec<(Distribution, &'static str)>> {
+    if crate::pulp::container::RepoKind::from_href(version).is_some() {
+        return Ok(crate::pulp::container::version_protection(&ctx.client, version).await?);
+    }
+    let t = RepoType::from_href(version).ok_or_else(|| anyhow!("unknown repository type: {version}"))?;
+    Ok(ops::version_protection(&ctx.client, &ctx.caps, t, version).await?.1)
 }
 
 /// The confirm lines when the next `retain` new versions make Pulp delete the current version of `names` (`latest_goes`).
@@ -2869,11 +2878,11 @@ fn acs_edit(app: &mut App, t: RepoType, edit: bool, item: Value) {
 /// The units added, removed and changed (same key, other unit) from version `a` to `b`, with a warning for a
 /// version of which Pulp counts other units than the compare lists (a content type it does not know, or two units
 /// with one key).
-async fn compare_versions(c: &PulpClient, caps: &Capabilities, t: RepoType, a: &str, b: &str) -> anyhow::Result<Vec<String>> {
-    let units = async |v: &str| ops::content_units_except(c, caps, t, v, &[]).await;
+async fn compare_versions(c: &PulpClient, caps: &Capabilities, types: &[ContentType], a: &str, b: &str) -> anyhow::Result<Vec<String>> {
+    let units = async |v: &str| ops::content_units_except(c, caps, types, v, &[]).await;
     let (ka, kb) = (units(a).await?, units(b).await?);
     let mut lines = ops::diff_units(&ka, &kb).lines(&short(a), &short(b));
-    let mut warnings: Vec<String> = ops::not_compared(caps, t).into_iter().collect();
+    let mut warnings: Vec<String> = ops::not_compared(caps, types).into_iter().collect();
     for (v, keys) in [(a, &ka), (b, &kb)] {
         let n = c.get::<RepoVersion>(v, &[]).await?.content_summary.present_count();
         if n != keys.len() as u64 {
@@ -2918,27 +2927,28 @@ fn version_action(app: &mut App, act: Act, item: Value) {
             });
         }
         Act::Restore => restore_preview(app, t, href, number),
-        Act::Repair => repair(app, t, href, number),
+        Act::Repair => repair(app, t.version_repair(), href, number),
         Act::Scan if t == RepoType::Rpm => scan(app, href, number),
-        Act::Compare => version_compare(app, t, href),
+        Act::Compare => version_compare(app, t.content_types(), |o| RepoType::from_href(o) == Some(t), href),
         Act::Delete => version_delete(app, t, href, number),
         _ => {}
     }
 }
 
 /// Compare version `href` with the one other marked version, older -> newer.
-fn version_compare(app: &mut App, t: RepoType, href: String) {
+/// `types` are the content types it lists; `same` says whether the other version is of the same kind.
+pub(super) fn version_compare(app: &mut App, types: &'static [ContentType], same: impl Fn(&str) -> bool, href: String) {
     let marked: Vec<String> = app.list.marked.iter().filter(|m| **m != href).cloned().collect();
     let [other] = marked.as_slice() else {
         return app.error("mark exactly one other version with Space, then compare");
     };
-    if RepoType::from_href(other) != Some(t) {
+    if !same(other) {
         return app.error("compare needs two versions of one repository type");
     }
     let other = other.clone();
     app.job("compare versions", move |ctx| async move {
         let (a, b) = if version_number(&other) <= version_number(&href) { (other, href) } else { (href, other) };
-        let lines = compare_versions(&ctx.client, &ctx.caps, t, &a, &b).await?;
+        let lines = compare_versions(&ctx.client, &ctx.caps, types, &a, &b).await?;
         ap(move |app| app.text("Version comparison", lines))
     });
 }
@@ -2953,24 +2963,35 @@ fn version_delete(app: &mut App, t: RepoType, href: String, number: String) {
         }
         refuse_snapshot_of(&ctx, &href).await?;
         let (pubs, by) = ops::version_protection(&ctx.client, &ctx.caps, t, &href).await?;
-        let id = short(&href);
-        if !by.is_empty() {
-            let mut lines = vec![format!("Pulp refuses to delete version {number} ({id}): these distributions use it.")];
-            lines.extend(by.iter().map(|(d, why)| format!("  {} ({}): {why}", d.name, d.base_url.as_deref().unwrap_or(&d.base_path))));
-            lines.push("First re-point them to another version (Rollback or Distribute), or edit or delete them.".into());
-            return ap(move |app| app.text(format!("Cannot delete version {number}"), lines));
-        }
-        let lines = vec![
-            format!("Delete repository version {number} ({id}) and its {} publication(s).", pubs.len()),
-            "No distribution uses it. Deleting versions is never needed for rollback: re-point a distribution instead.".into(),
-        ];
-        let label = format!("delete version {number}");
-        ap(move |app| app.confirm_danger(format!("Delete version {number}"), lines, &id, move |app| delete_and_unmark(app, href, label)))
+        version_delete_dialog(number, href, Some(pubs.len()), by)
     });
 }
 
+/// The refusal text or the typed confirm of a version delete; `publications` is `None` for a type that has none.
+pub(super) fn version_delete_dialog(
+    number: String,
+    href: String,
+    publications: Option<usize>,
+    by: Vec<(Distribution, &'static str)>,
+) -> anyhow::Result<Apply> {
+    let id = short(&href);
+    if !by.is_empty() {
+        let mut lines = vec![format!("Pulp refuses to delete version {number} ({id}): these distributions use it.")];
+        lines.extend(by.iter().map(|(d, why)| format!("  {} ({}): {why}", d.name, d.base_url.as_deref().unwrap_or(&d.base_path))));
+        lines.push("First re-point them to another version (Rollback or Distribute), or edit or delete them.".into());
+        return ap(move |app| app.text(format!("Cannot delete version {number}"), lines));
+    }
+    let publications = publications.map(|n| format!(" and its {n} publication(s)")).unwrap_or_default();
+    let lines = vec![
+        format!("Delete repository version {number} ({id}){publications}."),
+        "No distribution uses it. Deleting versions is never needed for rollback: re-point a distribution instead.".into(),
+    ];
+    let label = format!("delete version {number}");
+    ap(move |app| app.confirm_danger(format!("Delete version {number}"), lines, &id, move |app| delete_and_unmark(app, href, label)))
+}
+
 /// Delete `href`; its mark goes when the delete completes (`unmark_when_deleted`).
-fn delete_and_unmark(app: &mut App, href: String, label: String) {
+pub(super) fn delete_and_unmark(app: &mut App, href: String, label: String) {
     app.job(label.clone(), move |ctx| async move {
         let m = ctx.client.delete(&href).await?;
         ap(move |app| unmark_when_deleted(app, href, m, label))
@@ -3020,9 +3041,9 @@ fn orphans_pruned(app: &mut App, label: &str, t: &Task) {
 }
 
 /// Repair of `version`: ask how deep to check, show what the version has, then repair on confirmation.
-fn repair(app: &mut App, t: RepoType, version: String, number: String) {
-    if caps(app).is_some_and(|c| !c.has_endpoint(t.version_repair())) {
-        return app.error(format!("not supported by this server: repository version repair ({})", t.version_repair()));
+pub(super) fn repair(app: &mut App, repair_path: &'static str, version: String, number: String) {
+    if caps(app).is_some_and(|c| !c.has_endpoint(repair_path)) {
+        return app.error(format!("not supported by this server: repository version repair ({repair_path})"));
     }
     let help = "on = read every file and compare its digest (slow); off = check only that each file exists";
     let verify = Field::new("verify_checksums", "Verify checksums", FieldKind::Bool).value("true").help(help);
@@ -3201,10 +3222,10 @@ fn restore_preview(app: &mut App, t: RepoType, version: String, number: String) 
         }
         let drops: &[&str] = if t == RepoType::Deb { &deb::NEW_VERSION_DROPS } else { &[] };
         // Href-aware, as Compare: the same key with another unit is other content.
-        let new = ops::content_units_except(c, &ctx.caps, t, &version, drops).await?;
-        let d = ops::diff_units(&ops::content_units_except(c, &ctx.caps, t, &latest, &[]).await?, &new);
+        let new = ops::content_units_except(c, &ctx.caps, t.content_types(), &version, drops).await?;
+        let d = ops::diff_units(&ops::content_units_except(c, &ctx.caps, t.content_types(), &latest, &[]).await?, &new);
         let mut diff = d.lines(&format!("latest {}", short(&latest)), &format!("new (= v{number})"));
-        diff.splice(1..1, ops::not_compared(&ctx.caps, t));
+        diff.splice(1..1, ops::not_compared(&ctx.caps, t.content_types()));
         let lines = restore_lines(t, &r, &number, diff);
         let typed = name.clone();
         ap(move |app| {

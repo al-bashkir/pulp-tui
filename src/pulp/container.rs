@@ -183,6 +183,13 @@ pub fn protecting<'a>(version: &str, latest: &str, ds: &'a [Distribution]) -> Ve
     ds.iter().filter_map(|d| reason(d).map(|why| (d, why))).collect()
 }
 
+/// The distributions that protect `version`, with the reason (`protecting`, with the latest version of its repository).
+pub async fn version_protection(c: &PulpClient, version: &str) -> Result<Vec<(Distribution, &'static str)>> {
+    let repo: Value = c.get(&repo_of_version(version), &[("fields", "latest_version_href".into())]).await?;
+    let ds = distributions(c).await?;
+    Ok(protecting(version, text(&repo, "latest_version_href").as_str(), &ds).into_iter().map(|(d, why)| (d.clone(), why)).collect())
+}
+
 /// OpenAPI path of the migrate action of a push repository: pulp_container has it together with the sole-repository
 /// cascade (2.30; Executor notes, cascade key).
 pub const PUSH_MIGRATE: &str = "{container_container_push_repository_href}migrate/";

@@ -893,19 +893,19 @@ pub async fn content_keys_except(
     version: &str,
     skip: &[&str],
 ) -> Result<BTreeSet<String>> {
-    Ok(content_units_except(c, caps, t, version, skip).await?.into_keys().collect())
+    Ok(content_units_except(c, caps, t.content_types(), version, skip).await?.into_keys().collect())
 }
 
 /// `content_keys_except`, each key with the `pulp_href` of its unit (`diff_units`).
 pub async fn content_units_except(
     c: &PulpClient,
     caps: &Capabilities,
-    t: RepoType,
+    types: &[ContentType],
     version: &str,
     skip: &[&str],
 ) -> Result<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
-    for ct in t.content_types().iter().filter(|ct| !skip.contains(&ct.path) && caps.has_endpoint(ct.path)) {
+    for ct in types.iter().filter(|ct| !skip.contains(&ct.path) && caps.has_endpoint(ct.path)) {
         let fields = if ct.fields.contains("pulp_href") { ct.fields.to_string() } else { format!("pulp_href,{}", ct.fields) };
         let q = [("repository_version", version.to_string()), ("fields", fields), ("limit", CONTENT_PAGE.into())];
         let units: Vec<Value> = c.list_all(&c.api(ct.path), &q, 2_000_000).await?;
@@ -914,9 +914,9 @@ pub async fn content_units_except(
     Ok(out)
 }
 
-/// The line that names the content types of `t` that the server has no endpoint for, if any.
-pub fn not_compared(caps: &Capabilities, t: RepoType) -> Option<String> {
-    let absent: Vec<&str> = t.content_types().iter().filter(|ct| !caps.has_endpoint(ct.path)).map(|ct| ct.label).collect();
+/// The line that names the content types of `types` that the server has no endpoint for, if any.
+pub fn not_compared(caps: &Capabilities, types: &[ContentType]) -> Option<String> {
+    let absent: Vec<&str> = types.iter().filter(|ct| !caps.has_endpoint(ct.path)).map(|ct| ct.label).collect();
     (!absent.is_empty()).then(|| format!("not compared (not on this server): {}", absent.join(", ")))
 }
 
