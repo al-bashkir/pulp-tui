@@ -8,6 +8,10 @@ the Pulp REST API:
   metadata, add/remove/copy content, versions and diffs, publications (Deb: optional signing
   service, or verbatim), distributions (pinned or following latest), rollback by re-pointing, restore
   of an older version as the new latest version, served-content verification.
+* **Container repositories** (pulp_container): sync and push repositories, container and
+  pull-through remotes and distributions, namespaces, tags, manifests and blobs, tag and
+  untag, copy, remove an image, image signing, and delete confirms that name what Pulp
+  deletes with an object. Images are pushed and pulled with podman.
 * **Content Views and lifecycle environments** (Katello-inspired, implemented by pulp-tui
   on top of Pulp; not a Pulp or Katello API): filtered multi-repository snapshots,
   numbered immutable versions, promotion along `Library -> Dev -> … -> Prod`, rollback,

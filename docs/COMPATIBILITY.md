@@ -11,6 +11,7 @@ containers of `quay.io/pulp/pulp:latest`:
 | pulp_file                             | 1.16.0                                              |
 | pulp_rpm                              | 3.39.5                                              |
 | pulp_deb                              | 3.11.1                                              |
+| pulp_container                        | 2.30.1                                              |
 | PostgreSQL (optional shared database) | 16.16 (`docker.io/library/postgres:16`), sqlx 0.9.1 |
 | Client OS                             | Fedora 44 (Linux 7.3), Rust 1.100.0                 |
 
@@ -18,11 +19,16 @@ On 2026-11-09, all live scenarios, `real` included (Debian `main`, Rocky 9 BaseO
 AppStream), passed on fresh containers of these images: 685 unit, 53 mock HTTP, 162 live
 and 3 `real` tests on each.
 
-| Image                       | pulpcore / pulp_file | pulp_rpm | pulp_deb | `real` |
-| --------------------------- | -------------------- | -------- | -------- | ------ |
-| `quay.io/pulp/pulp:3.63.36` | 3.63.36              | 3.27.12  | 3.5.4    | 836 s  |
-| `quay.io/pulp/pulp:3.95.3`  | 3.95.3               | 3.34.0   | 3.8.1    | 816 s  |
-| `quay.io/pulp/pulp:latest`  | 3.123.1              | 3.39.5   | 3.11.1   | 644 s  |
+| Image                       | pulpcore / pulp_file | pulp_rpm | pulp_deb | pulp_container | `real` |
+| --------------------------- | -------------------- | -------- | -------- | -------------- | ------ |
+| `quay.io/pulp/pulp:3.63.36` | 3.63.36              | 3.27.12  | 3.5.4    | 2.22.8         | 836 s  |
+| `quay.io/pulp/pulp:3.95.3`  | 3.95.3               | 3.34.0   | 3.8.1    | 2.27.0         | 816 s  |
+| `quay.io/pulp/pulp:latest`  | 3.123.1              | 3.39.5   | 3.11.1   | 2.30.1         | 644 s  |
+
+* The runs of 2026-11-09 had no container scenario. The pulp_container versions are those of
+  the images. The `container` scenario
+  (`tests/live_container.rs`) ran live on `latest`; the facts of 2.22.8 and 2.27.0 below were
+  read in the source of their images.
 
 * On 3.95.3 and 3.63.36, four TUI tests new in audit 3 first failed. Each one used a field
   or a guard type that only newer servers have: File sync `optimize` (pulp_file 3.95.3),
@@ -42,8 +48,8 @@ Other versions are not tested. pulp-tui detects capabilities at runtime.
 
 General rules:
 
-* **Plugin**: the `status/` component (`rpm`, `file`, `deb`). Without it, the screens show
-  "not supported: pulp_rpm plugin" (or the File or Deb one).
+* **Plugin**: the `status/` component (`rpm`, `file`, `deb`, `container`). Without it, the
+  screens show "not supported: pulp_rpm plugin" (or the File, Deb or container one).
 * **Endpoint**: the path and method in the OpenAPI. Without it, the action shows "not
   supported by this server: <feature> (<path>)" before its form or confirmation and sends
   nothing, for example "not supported by this server: comps.xml upload (rpm/comps/)".
@@ -95,6 +101,15 @@ General rules:
 | RBAC guard download access (**a**)        | `{r_b_a_c_content_guard_href}add_role/`                              | endpoint message                          |
 | Object roles (**B**)                      | operation `<collection>_list_roles`, e.g. `repositories_rpm_rpm_…`   | endpoint message                          |
 | Task group cancel                         | `patch` on `{task_group_href}`                                       | endpoint message                          |
+| Container screens                         | `status/` component `container`, then the endpoint of the screen     | plugin message; screen not supported      |
+| Pull-through remotes, distributions       | `pull-through/` of `remotes/container/`, `distributions/container/`  | screen not supported                      |
+| Container namespaces                      | `pulp_container/namespaces/`                                         | screen not supported                      |
+| Container sync, copy (**f C**)            | `post` of `{repo}sync/`, `copy_tags/`, `copy_manifests/` (10)        | endpoint message                          |
+| Container add, remove (**a x**)           | `post` of `{repo}add/`, `remove/` (10)                               | endpoint message                          |
+| Container tag, untag, sign (**T u K**)    | `post` of `{repo}tag/`, `untag/`, `sign/` (10)                       | endpoint message                          |
+| Remove image, remove signatures (**X**)   | `post` of `{push_repo}remove_image/`, `remove_signatures/` (10)      | endpoint message                          |
+| Container labels (**L**)                  | `post` of `{container_tag_href}set_label/` and the 3 like it (11)    | endpoint message                          |
+| Delete cascade of a distribution          | `{push_repo}migrate/` (12)                                           | confirm names a push repository only      |
 
 1. For the copy action. A Content View publish gets the server's error.
 2. Also for Add to repository and Content View Publish. Resume of such a version stops
@@ -112,6 +127,16 @@ General rules:
    the same as in (6).
 8. pulp_rpm 3.27.12, 3.34.0 and 3.39.5 have it (read in their images).
 9. pulp_rpm 3.39.5 has it; 3.27.12 and 3.34.0 do not (read in their images).
+10. `{repo}` is `{container_container_repository_href}`, `{push_repo}` is
+    `{container_container_push_repository_href}`. Each action uses the endpoint of the kind
+    that the row has: `sync/`, `add/`, `remove/`, `copy_tags/` and `copy_manifests/` are for
+    sync repositories; `remove_image/` and `remove_signatures/` for push repositories;
+    `tag/`, `untag/` and `sign/` for both. pulp_container 2.22.8, 2.27.0 and 2.30.1 have
+    `copy_tags/`, `copy_manifests/`, and the push `sign/`, `remove_image/`, `remove_signatures/`.
+11. The tag, manifest, blob and signature endpoints. pulp_container 2.27.0 and 2.30.1 have
+    them; 2.22.8 does not.
+12. Only pulp_container 2.30.1 has push `migrate/`. The same server deletes a container
+    repository with its only distribution (see "pulp_container").
 
 ### Form fields
 
@@ -127,8 +152,14 @@ General rules:
 | Filesystem export (**E**)      | `start_repository_version` of `FilesystemExport`                                         |
 | Sync                           | `optimize` (RPM, File, Deb), `skip_types` (RPM): `{Rpm,File,Apt}RepositorySyncURL`       |
 | Upstream Pulp (`UpstreamPulp`) | `policy`, replica download policy, concurrency, retries, timeouts                        |
+| Container remote               | `upstream_name`, `includes`, `excludes`, `sigstore` of `container.ContainerRemote`       |
+| Container sync (**f**)         | `signed_only` of `ContainerRepositorySyncURL`                                            |
 
 * A hidden sync option uses the server default.
+* **Container remote**: `includes` and `excludes` are in `container.ContainerRemote` of
+  pulp_container 2.30.1 only. Without `includes`, the form shows `include_tags` and
+  `exclude_tags` (pulp_container 2.22.8 and 2.27.0). `container.ContainerPullThroughRemote` has
+  `includes` and `excludes` in all three.
 * **Remote**: the form shows only the fields of the type's schema (`rpm.RpmRemote`,
   `rpm.UlnRemote`, `file.FileRemote`, `file.FileGitRemote`, `deb.AptRemote`); Labels always.
   The four timeouts are floats (`FloatField(min_value=0.0, allow_null=True)`, also on
@@ -186,6 +217,13 @@ next section.
   Content View (`exclude name=*-dbg`): signed, unsigned (`none`), resumed from a checkpoint,
   promoted to Dev, used by a composite. A per-release key of the source signs a
   `same as source` publish; a `none` publish removes it.
+* **Container** (`live_container`, pulp_container 2.30.1, through the TUI): a `podman push` of
+  a small fixture image, the screens (repositories, versions, tags, manifests, distributions
+  with the registry path, namespaces); container and pull-through remotes; sync of a pulp2
+  registry; tag, untag, copy, remove and add; compare, repair and delete of versions; sign;
+  the delete confirms of a distribution and a namespace against what Pulp deletes; a Pulp
+  export; native replication. A step that the server lacks (for example a push repository,
+  which a push makes only before 2.30) skips with a message.
 * **Native replication**: select by `q_select`, `nodelete` policy, rerun, upstream update.
 * **Fallback replication**: dry run, create, idempotent rerun, upstream update, conflict
   with native-replicated objects, loop guard, self-replication guard.
@@ -1012,6 +1050,49 @@ Read in pulp_deb 3.11.1 (`pulp_deb/app/`) and its OpenAPI.
   without one; pulp_rpm 3.39.5 refuses `""` (nullable, `minLength` 1) with 400. `import-repos`
   leaves out every `""` field (the server default applies) and does not report it as "differs".
 
+## pulp_container
+
+Read in pulp_container 2.22.8 (pulpcore 3.63.36), 2.27.0 (3.95.3) and 2.30.1 (3.125.0): the
+source in each image and its OpenAPI.
+
+| Image   | `podman push` makes  | Deletes a sole container repository | push `migrate/` | `includes` | content `set_label/` |
+| ------- | -------------------- | ----------------------------------- | --------------- | ---------- | -------------------- |
+| 3.63.36 | push repository      | no                                  | no              | no         | no                   |
+| 3.95.3  | push repository      | no                                  | no              | no         | yes                  |
+| latest  | container repository | yes                                 | yes             | yes        | yes                  |
+
+* **Push.** On 2.22.8 and 2.27.0 a push makes a push repository
+  (`/repositories/container/container-push/<uuid>/`); on 2.30.1 a container repository
+  (`/repositories/container/container/<uuid>/`, `registry_api.py` `create_dr`). The registry
+  path is `<host>/<base path>` in both. A push repository has no create and no delete in the
+  API: Pulp deletes it with its distribution. All three images have `copy_tags/`,
+  `copy_manifests/`, and the push `sign/`, `remove_image/` and `remove_signatures/`.
+* **Delete of a container distribution.** Pulp deletes the repository that it serves when it
+  is a push repository. Only 2.30.1 also deletes a container repository that no other
+  distribution serves (`repository_deleted_with_distribution`, `distributions.count() <= 1`).
+  Pulp keeps the repository when the distribution pins a version or serves nothing.
+  pulp-tui reads the push `migrate/` endpoint to know this (`deletes_sole_repository`): it
+  exists on 2.30.1 only, as the cascade. The confirm names the repository that goes.
+* **Delete of a pull-through distribution.** The distributions that it made go with it
+  (`on_delete=CASCADE` of the link, in all three), and their own linked distributions in other
+  namespaces. Their repositories stay.
+* **Delete of a namespace.** Pulp deletes all its distributions, and with them the repositories
+  of the rule above (a push repository; on 2.30.1 also a sole container repository), then the
+  namespace. A namespace has no `PATCH`.
+* **One version of a push repository.** A distribution cannot serve it: Pulp answers HTTP 400
+  ("cannot be distributed by specifying a ..."), in all three. The distribution form refuses it
+  first.
+* **Sign.** A repository with exactly one distribution signs for its base path and refuses
+  `future_base_path`; with none or several, Pulp needs it, and it must match the base path of
+  the distribution (`serializers.py`; 2.27.0 and 2.30.1 use `get_full_path`, which is domain
+  aware). The form follows this.
+* **Remote.** `upstream_name`, `sigstore` and the tag filters (`include_tags`, `exclude_tags`;
+  `includes`, `excludes` on 2.30.1). `ContainerRepositorySyncURL` has `mirror`, `remote` and
+  `signed_only` in all three. Pull-through remotes and distributions are in all three.
+* **Replication.** `replica.py` is in all three: native replication copies the container
+  distributions (live, 2.30.1). The fallback does not (RPM, File and Deb only), and a Content
+  View takes no container repository.
+
 ## Shared database (PostgreSQL)
 
 ### Database TLS and `ca_cert`
@@ -1055,7 +1136,10 @@ or IpAddress(127.0.0.1)`.
 
 ## Unsupported or limited
 
-* Plugins other than pulp_rpm, pulp_file and pulp_deb (container, python, …).
+* Plugins other than pulp_rpm, pulp_file, pulp_deb and pulp_container (python, …).
+* pulp_container: no image build, and no push `migrate/` (use podman and the API). A container
+  repository is not in Content Views, filters and the fallback replication; use native
+  replication or a Pulp exporter. Signing services can be picked, not created.
 * pulp_deb: no dependency solving. Fallback replication copies binary packages only (no
   source packages, udebs or installer files).
 * RPM layout `nested_by_digest`: served-content checks skip the package probe (metadata is

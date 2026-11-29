@@ -345,11 +345,68 @@ On edit, a release that you remove from a per-release list loses its override. A
 signed by the service of the publication, else the per-release service, else the service of the
 repository. A Deb distribution serves at `<content URL>/dists/<distribution>/...`.
 
+### Container repositories (pulp_container)
+
+Screen **Container Repos**. It needs pulp_container (the `status/` component `container`). `t`
+toggles two screens: **Container Repositories** (sync repositories) and **Container Push
+Repositories**. Columns are the same as on the other repository screens. pulp-tui does not build
+images and does not push or pull them: use podman for that (`podman push`, `podman pull`).
+
+A **sync** repository has a default remote and gets its content from a sync, a copy or an add. A
+**push** repository gets its content from a push to the registry. Pulp makes it on the first
+push, and removes it with its distribution, so a push repository has no **c** and no **d**.
+What a push makes depends on the server:
+
+* pulp_container 2.30 (pulpcore 3.125): a container (sync) repository.
+* pulp_container 2.22 and 2.27 (pulpcore 3.63 and 3.95): a push repository.
+
+Sync repository keys:
+
+* **v** versions. **o** the tags of the latest version. **H** sync history. **i** full JSON.
+  **B** object roles.
+* **f** sync. Choose the remote (empty = the default remote; a repository without one needs a
+  picked remote), the policy (`additive` or `mirror`) and **Signed only** (sync only the
+  manifests that have a signature). A `mirror` sync shows a warning first. With **Retain
+  versions** 1, Pulp deletes the current version after the sync, unless a distribution serves
+  it: you then type the repository name.
+* **C** copies the tags or the manifests of another container repository, or of one of its
+  versions, into this repository (a new version). The tags or manifests come with what they need.
+* **K** signs the images with a signing service. **Tags**: empty = all. **Future base path**:
+  Pulp signs for the base path of the distribution that serves the repository, and refuses the
+  field, when exactly one distribution serves it. With none or several, the form needs it.
+* **c** / **e** / **d** create / edit / delete. Fields: name, description, default remote,
+  **Retain versions**, manifest signing service, labels. A lower **Retain versions** lists the
+  versions that Pulp deletes at once, and you type the repository name, as for the other types.
+  Delete names the number of versions and each distribution that serves the repository.
+
+Push repository keys: **v**, **o**, **i** and **B** as above, **K** sign, **e** edit, and
+**X** removes the signatures of one key (**Key id**: the `key_id` column of the signatures) in a
+new version.
+
+Versions of a container repository: **o** content, **m** compare, **F** repair, **d** delete,
+**O** prune orphans (as for RPM, File and Deb).
+
+The **Content** screen of a container version has the title `Container tags of <repository>@v<n>`.
+`t` cycles tags, manifests, blobs and signatures. **i** full JSON, **L** sets or unsets a label
+(a label key and a value; the server needs the `set_label/` endpoint).
+
+* Tags: **u** removes the tag (a new version; the manifest stays).
+* Manifests: **T** tags the manifest (a tag with that name on another manifest moves to this
+  one). **X** (push repositories only) removes the image: the manifest, its tags and signatures,
+  and the blobs and manifests that nothing else in the version uses. You type the repository name.
+* Tags and manifests of a sync repository: **x** removes the marked units, with what only they
+  use, and **a** adds them to another sync repository.
+
+Each change of the content makes a new version of the **latest** version. On an older version
+the confirm says so: `NOTE: this changes the LATEST version 5 of <repository>, not the version 3
+shown here.` When the new version makes Pulp delete the current one (**Retain versions** 1 and
+no distribution serves it), the confirm says so and you type the repository name.
+
 ### Remotes
 
-`t` toggles RPM, RPM ULN, File, File Git, Deb. **c** / **e** / **d** create / edit / delete,
-**i** full JSON. The form shows only the fields of the server's schema for the type. Delete
-lists the repositories that use the remote. Pulp does not delete a remote that an alternate
+`t` toggles RPM, RPM ULN, File, File Git, Deb, Container, Pull-through. **c** / **e** / **d**
+create / edit / delete, **i** full JSON. The form shows only the fields of the server's schema
+for the type. Delete lists the repositories that use the remote. Pulp does not delete a remote that an alternate
 content source (ACS) uses, so pulp-tui refuses it (also in a bulk delete) and names the ACS:
 delete them or change their remote first. An ACS takes only RPM, File and Deb remotes, never a
 ULN or Git remote.
@@ -392,6 +449,22 @@ Deb fields:
   missing.
 * **GPG public key**: a local file. Pulp checks the `Release` signature with it.
 * **Excluded package metadata fields**: `field,...`. The sync drops these custom fields.
+
+Container fields (a registry; the URL is `http://` or `https://`, for example
+`https://quay.io`):
+
+* **Upstream name** (required): the image path upstream, for example `podman/hello`.
+* **Includes**, **Excludes**: tags or digests, comma-separated, globs such as `v1.*`; empty =
+  all. A server before pulp_container 2.28 has no `includes`: the form then shows
+  `include_tags` and `exclude_tags`.
+* **Sigstore**: the URL of a sigstore with the signatures.
+
+Pull-through fields: the common fields, **Includes** and **Excludes**. A pull-through remote
+makes Pulp pull an image from the registry on the first pull of a client (see Distributions).
+The list of a Pull-through remote shows its includes.
+
+Delete of a container or pull-through remote also lists the distributions that pull through
+it: they stop pulling new images.
 
 ### Alternate Sources
 
@@ -531,7 +604,7 @@ releases, components, indices and more). `/` searches package names or file path
 
 ### Distributions
 
-`t` toggles RPM/File/Deb. Details show **PINNED** (a publication or a version), **FOLLOWS
+`t` toggles RPM/File/Deb/Container/Pull-through. Details show **PINNED** (a publication or a version), **FOLLOWS
 LATEST** (a repository) or **CHECKPOINTS** (a checkpoint distribution of a repository). The
 *binding* column shows `pinned`, `latest` or `checkpoint`. **i** full JSON.
 
@@ -570,6 +643,41 @@ LATEST** (a repository) or **CHECKPOINTS** (a checkpoint distribution of a repos
   re-point, re-bind or rename it, or change its `pulp_tui_*` labels. Use promote or roll back.
   You cannot delete it, also not as a marked item. Unpromote the view from the environment.
 
+**Container Distributions** (`t` after Deb) have the columns name, base path, repository and
+registry path. The details show the registry path and `Pull: podman pull <registry path>`. The
+form has **Serve**: `repository (latest)`, `one version` (with **Version number**; empty = the
+latest version now) or `none`. Pulp does not serve one version of a push repository: the form
+refuses it before any request. **Private** and **Hidden** are flags. An edit that changes what it
+serves, its base path, its content guard or **Private** shows each value now and after, and you
+type its name.
+
+A **Pull-through Distribution** (`t` again) has a remote and the columns name, base path, remote
+and `created`. `created` counts the distributions that Pulp made on the first pulls of clients.
+Pull a new image through its base path and Pulp makes a distribution for it.
+
+Delete of a distribution names what Pulp deletes with it:
+
+* A container distribution that follows a repository (not a pinned version, not none) also
+  deletes the repository when it is a push repository. On a server with the push `migrate/`
+  endpoint (pulp_container 2.30), it also deletes a container repository that no other
+  distribution serves. The confirm names the repository.
+* A pull-through distribution also deletes the distributions that it made (and their linked
+  distributions in other namespaces). Their repositories stay. The confirm counts them.
+
+Type the distribution name to delete.
+
+### Namespaces
+
+Screen **Namespaces**: the namespaces of the registry (the first part of an image path, for
+example `ns` in `ns/web`). Columns: name, created. **c** creates one (a name and labels), **d**
+deletes it, **B** object roles, **i** full JSON. There is no **e**: Pulp has no `PATCH` for a
+namespace, and the name is a part of every image path below it.
+
+Delete of a namespace deletes all its distributions, and what the delete rules above name:
+the repositories that go with them, the distributions that its pull-through distributions made
+and their linked distributions in other namespaces. The confirm lists all of them with counts, a
+line with 0 is left out, and you type the namespace name.
+
 ### Content Guards
 
 A content guard decides who may download from the distributions that use it. The list shows
@@ -602,7 +710,8 @@ the distributions that use it. **i** full JSON.
 ### Content Views
 
 Managed by pulp-tui, not by Pulp (see [ARCHITECTURE.md](ARCHITECTURE.md)). Columns: composite,
-repositories, latest version, environments with bound versions and states.
+repositories, latest version, environments with bound versions and states. A view has no
+container repositories, and no filter rule takes container content.
 
 The *environments* column shows the version that each environment serves. A promotion that did not
 complete shows after it: `Dev:v1 (v2 failed)` means that Dev still serves v1 and the promotion of
@@ -839,7 +948,8 @@ for example `web:v1 (v2 partial)`.
 
 ### Replication
 
-Native Upstream Pulp objects (tech preview).
+Native Upstream Pulp objects (tech preview). Pulp replicates container distributions too. The
+fallback (**F**) does not: it takes RPM, File and Deb.
 
 * **R** replicates now and shows the task group result.
 * **H** shows the 5 newest replication task groups of this upstream.
@@ -898,7 +1008,7 @@ snapshots, marked `(snapshot of Content View <view>)`: export a published versio
 
 Pulp exporters:
 
-* **c** / **e**: name, directory, and RPM, File and Deb repositories.
+* **c** / **e**: name, directory, and RPM, File, Deb and container repositories.
 * **E** exports. The form shows each repository with its latest version and its version in the
   last export. The export is one file, or chunks of a maximum size (`1GB`). Default: a full export
   of the latest versions.
@@ -914,7 +1024,8 @@ Pulp exporters:
 * **d** on an exporter shows its number of exports; type its name. The export files stay on the
   server disk.
 
-Filesystem exporters write the plain files of one publication or version:
+Filesystem exporters write the plain files of one publication or version (RPM, File and Deb; a
+container repository has no publication, so **E** refuses it):
 
 * **c** / **e**: name, directory, method (`write`, `hardlink` or `symlink`).
 * **E**: a repository, a version (empty = latest), and a publication of that version or the
