@@ -455,7 +455,7 @@ fn namespace_delete_lines(name: &str, i: &container::NamespaceImpact) -> Vec<Str
         .chain([
             counted("distribution(s)", &i.distributions),
             counted("pull-through distribution(s)", &i.pull_through),
-            counted("distribution(s) in other namespaces, linked to its pull-through distributions", &i.linked),
+            counted("distribution(s) in other namespaces or hidden from you, linked to its pull-through distributions", &i.linked),
             counted("repository(ies) that go with their distribution", &repos),
         ])
         .chain([Some("Pulp cannot undo this.".to_string())])
@@ -814,7 +814,7 @@ fn pull_through_fields(v: &Value, required: bool) -> [Field; 2] {
     let mut made_field = Field::pick("distributions", "Distributions", Source::Container(ContainerPick::Distributions))
         .multi()
         .value(made.join("\n"))
-        .help("the distributions of its pulls; Pulp deletes them with it");
+        .help("made by its pulls or linked to it, in any namespace; Pulp deletes them with it");
     if !made.is_empty() {
         made_field.shown = format!("{} selected", made.len());
     }
@@ -1001,10 +1001,13 @@ async fn dist_delete_lines(ctx: &Ctx, kind: DistKind, href: &str) -> anyhow::Res
                 .collect()
         }
         DistKind::PullThrough => {
-            // pulp_container: the distributions of its pulls go with it (`on_delete=CASCADE`), not through the
-            // distribution delete, so their repositories stay.
-            let n = d["distributions"].as_array().map_or(0, Vec::len);
-            let also = (n > 0).then(|| format!("Pulp also deletes the {n} distribution(s) it made; their repositories stay."));
+            // The distributions in its list go with it (`on_delete=CASCADE`), not through the distribution delete, so
+            // their repositories stay.
+            let names = container::pull_through_impact(&ctx.client, &d).await?;
+            let also = (!names.is_empty()).then(|| {
+                let (n, names) = (names.len(), names.join(", "));
+                format!("Pulp also deletes the {n} distribution(s) in its list (made by its pulls or linked to it): {names}; their repositories stay.")
+            });
             [format!("Delete pull-through distribution {name}.")].into_iter().chain(also).collect()
         }
     })
@@ -1429,22 +1432,26 @@ mod tests {
         }
     }
 
+    /// Its list holds the distributions of its pulls and the ones that a user linked to it, in any namespace: Pulp
+    /// deletes them all with it (`on_delete=CASCADE`). The confirm names each, from one read of the container
+    /// distributions; one that the user cannot see by its id.
     #[tokio::test]
-    async fn pull_through_distribution_delete_counts_what_it_made() {
+    async fn pull_through_distribution_delete_names_the_distributions_in_its_list() {
         let server = wiremock::MockServer::start().await;
         let href = format!("{API}distributions/container/pull-through/1/");
-        let made = [format!("{API}distributions/container/container/1/"), format!("{API}distributions/container/container/2/")];
-        get(&server, &href, json!({ "pulp_href": href, "name": "hub", "base_path": "hub", "distributions": made })).await;
+        let d = |n: u32| format!("{API}distributions/container/container/{n}/");
+        get(&server, &href, json!({ "pulp_href": href, "name": "hub", "base_path": "hub", "distributions": [d(1), d(2), d(9)] })).await;
+        let rows =
+            json!([{ "pulp_href": d(1), "name": "hub/a" }, { "pulp_href": d(2), "name": "other/b" }, { "pulp_href": d(3), "name": "x" }]);
+        get(&server, &format!("{API}distributions/container/container/"), page(rows)).await;
         answer(&server, "DELETE", &href, 202, json!({ "task": format!("{API}tasks/1/") })).await;
         let (mut app, mut rx) = connected(&server).await;
         app.list.kind = dists(DistKind::PullThrough);
         actions::run(&mut app, Act::Delete, json!({ "pulp_href": href, "name": "hub", "distributions": [] }));
         settle(&mut app, &mut rx).await;
         let Some(Modal::Confirm { lines, typed, on_yes, .. }) = app.modal.take() else { panic!("no confirm") };
-        assert_eq!(
-            lines,
-            ["Delete pull-through distribution hub.", "Pulp also deletes the 2 distribution(s) it made; their repositories stay."]
-        );
+        let also = "Pulp also deletes the 3 distribution(s) in its list (made by its pulls or linked to it): hub/a, other/b, 9; their repositories stay.";
+        assert_eq!(lines, ["Delete pull-through distribution hub.", also]);
         assert_eq!(typed.as_deref(), Some("hub"));
         on_yes.unwrap()(&mut app);
         settle(&mut app, &mut rx).await;
@@ -1620,24 +1627,28 @@ mod tests {
         assert_eq!(bodies(&server, "PATCH", &href).await, [json!({ "pulp_labels": {} })]);
     }
 
+    /// An empty list leaves the line out; a row without the field fails the read (as the namespace delete does): a count
+    /// of 0 would let the confirm name less than Pulp deletes.
     #[tokio::test]
-    async fn pull_through_distribution_delete_counts_none_or_one() {
+    async fn pull_through_distribution_delete_of_an_empty_list_or_a_row_without_the_list() {
         let href = format!("{API}distributions/container/pull-through/1/");
-        let one = ["Delete pull-through distribution hub.", "Pulp also deletes the 1 distribution(s) it made; their repositories stay."];
-        let none = ["Delete pull-through distribution hub."];
-        for (hub, want) in [
-            (json!({ "pulp_href": href, "name": "hub", "distributions": [] }), &none[..]),
-            (json!({ "pulp_href": href, "name": "hub" }), &none[..]),
-            (json!({ "pulp_href": href, "name": "hub", "distributions": ["/d/1/"] }), &one[..]),
-        ] {
+        for (hub, confirm) in
+            [(json!({ "pulp_href": href, "name": "hub", "distributions": [] }), true), (json!({ "pulp_href": href, "name": "hub" }), false)]
+        {
             let server = wiremock::MockServer::start().await;
             get(&server, &href, hub.clone()).await;
             let (mut app, mut rx) = connected(&server).await;
             app.list.kind = dists(DistKind::PullThrough);
             actions::run(&mut app, Act::Delete, json!({ "pulp_href": href, "name": "hub" }));
             settle(&mut app, &mut rx).await;
-            let Some(Modal::Confirm { lines, .. }) = app.modal.take() else { panic!("no confirm") };
-            assert_eq!(lines, want, "{hub}");
+            match app.modal.take() {
+                Some(Modal::Confirm { lines, .. }) if confirm => assert_eq!(lines, ["Delete pull-through distribution hub."]),
+                m => {
+                    assert!(!confirm && !matches!(m, Some(Modal::Confirm { .. })), "{hub}");
+                    let notices: Vec<_> = app.notices.iter().map(|n| n.text.clone()).collect();
+                    assert!(notices.iter().any(|n| n.contains("hub has no distributions field")), "{notices:?}");
+                }
+            }
         }
     }
 
@@ -1720,10 +1731,11 @@ mod tests {
         let d = |n: u32, name: &str, ns: &str, repo: &str| ctr_dist(n, name, name, json!({ "namespace": ns, "repository": repo }));
         let all = page(json!([d(1, "ns/a", NS, PUSH), d(2, "ns/b", NS, SYNC), d(3, "other/c", other, "")]));
         get(server, &format!("{API}distributions/container/container/"), all).await;
-        // `other/c` is listed by `ns-hub`: it goes with the hub, but its repository stays.
-        let linked = format!("{API}distributions/container/container/3/");
+        // `other/c` is listed by `ns-hub`: it goes with the hub, but its repository stays. So does `7`, which the user
+        // cannot see (not in the list above).
+        let (linked, hidden) = (format!("{API}distributions/container/container/3/"), format!("{API}distributions/container/container/7/"));
         let hubs = page(json!([
-            { "name": "ns-hub", "namespace": NS, "distributions": [linked] },
+            { "name": "ns-hub", "namespace": NS, "distributions": [linked, hidden] },
             { "name": "other-hub", "namespace": other, "distributions": [] },
         ]));
         get(server, &format!("{API}distributions/container/pull-through/"), hubs).await;
@@ -1745,7 +1757,7 @@ mod tests {
                 "Delete namespace ns and everything in it:",
                 "  2 distribution(s): ns/a, ns/b",
                 "  1 pull-through distribution(s): ns-hub",
-                "  1 distribution(s) in other namespaces, linked to its pull-through distributions: other/c",
+                "  2 distribution(s) in other namespaces or hidden from you, linked to its pull-through distributions: other/c, 7",
                 "  2 repository(ies) that go with their distribution: ns/p (push), ns/web",
                 "Pulp cannot undo this."
             ]

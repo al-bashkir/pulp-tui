@@ -5,7 +5,7 @@
 use super::Capabilities;
 use super::client::{Mutation, Page, PulpClient, PulpError, Result};
 use super::models::{ContentType, Distribution, text};
-use super::ops::repo_of_version;
+use super::ops::{repo_of_version, short};
 use serde_json::{Value, json};
 
 /// Key of the plugin in the status `versions` list.
@@ -246,8 +246,8 @@ pub async fn deleted_with(c: &PulpClient, caps: &Capabilities, d: &Value) -> Res
 pub struct NamespaceImpact {
     pub distributions: Vec<String>,
     pub pull_through: Vec<String>,
-    /// Distributions of other namespaces that a pull-through distribution of this one lists: Pulp deletes them with it
-    /// (database cascade), but not their repositories.
+    /// Distributions that a pull-through distribution of this one lists and that are not its own (another namespace, or
+    /// one that the user cannot see, by its id): Pulp deletes them with it (database cascade), but not their repositories.
     pub linked: Vec<String>,
     pub repositories: Vec<Gone>,
 }
@@ -255,9 +255,9 @@ pub struct NamespaceImpact {
 /// What Pulp deletes with namespace `ns` (pulp_container `ContainerNamespaceViewSet.destroy`): its distributions
 /// (`namespace` is its href, filtered here: a pull-through list has no namespace filter), its pull-through distributions
 /// (database cascade), and for each distribution what `deleted_with` names. A pull-through distribution also takes the
-/// distributions it lists, in any namespace (`ContainerDistribution.pull_through_distribution`, CASCADE): those of
-/// other namespaces are `linked`, and their repositories stay. A row without `namespace`, or a pull-through row without
-/// `distributions`, fails the read: counting 0 would let the confirm name less than Pulp deletes.
+/// distributions it lists (`listed`): those that are not of the namespace are `linked`, and their repositories stay. A
+/// row without `namespace`, or a pull-through row without `distributions`, fails the read: counting 0 would let the
+/// confirm name less than Pulp deletes.
 pub async fn namespace_impact(c: &PulpClient, caps: &Capabilities, ns: &Value) -> Result<NamespaceImpact> {
     let href = text(ns, "pulp_href");
     let mut impact = NamespaceImpact::default();
@@ -277,8 +277,36 @@ fn in_namespace(d: &Value, href: &str) -> Result<bool> {
     Ok(*owner.ok_or_else(|| PulpError::Decode(format!("distribution {} has no namespace field", text(d, "name"))))? == *href)
 }
 
-/// Add the pull-through distributions of namespace `href` to `impact`; return the hrefs of the distributions that they
-/// made.
+/// The hrefs in the list of pull-through distribution `d`: the distributions of its pulls and the ones that a user
+/// linked to it, in any namespace; Pulp deletes them with it (`ContainerDistribution.pull_through_distribution`,
+/// CASCADE). A row without `distributions` is an error: counting 0 would let a confirm name less than Pulp deletes.
+fn listed(d: &Value) -> Result<Vec<String>> {
+    let Some(list) = d["distributions"].as_array() else {
+        return Err(PulpError::Decode(format!("pull-through distribution {} has no distributions field", text(d, "name"))));
+    };
+    Ok(list.iter().filter_map(Value::as_str).map(String::from).collect())
+}
+
+/// The names of the distributions `hrefs` in the container distribution rows `rows`; one that is not there (the user
+/// cannot see it, but Pulp deletes it all the same) by its id.
+fn names_of(hrefs: &[String], rows: &[Value]) -> Vec<String> {
+    let name = |h: &String| rows.iter().find(|r| r["pulp_href"] == h.as_str()).map(|r| text(r, "name"));
+    hrefs.iter().map(|h| name(h).unwrap_or_else(|| short(h))).collect()
+}
+
+/// The names of the distributions that Pulp deletes with pull-through distribution `d` (`listed`), from one read of
+/// the container distributions.
+pub async fn pull_through_impact(c: &PulpClient, d: &Value) -> Result<Vec<String>> {
+    let hrefs = listed(d)?;
+    if hrefs.is_empty() {
+        return Ok(vec![]);
+    }
+    let q = [("fields", "pulp_href,name".to_string())];
+    let rows: Vec<Value> = c.list_all(&c.api(DistKind::Container.collection()), &q, 100_000).await?;
+    Ok(names_of(&hrefs, &rows))
+}
+
+/// Add the pull-through distributions of namespace `href` to `impact`; return the hrefs that they list (`listed`).
 async fn pull_through_in(c: &PulpClient, href: &str, impact: &mut NamespaceImpact) -> Result<Vec<String>> {
     let q = [("fields", "name,namespace,distributions".to_string())];
     let hubs: Vec<Value> = c.list_all(&c.api(DistKind::PullThrough.collection()), &q, 100_000).await?;
@@ -287,28 +315,28 @@ async fn pull_through_in(c: &PulpClient, href: &str, impact: &mut NamespaceImpac
         if !in_namespace(d, href)? {
             continue;
         }
-        let Some(list) = d["distributions"].as_array() else {
-            return Err(PulpError::Decode(format!("pull-through distribution {} has no distributions field", text(d, "name"))));
-        };
-        made.extend(list.iter().filter_map(Value::as_str).map(String::from));
+        made.extend(listed(d)?);
         impact.pull_through.push(text(d, "name"));
     }
     Ok(made)
 }
 
-/// Add the container distributions of namespace `href`, the repositories that go with them and the `linked` ones
-/// (those in `made`) to `impact`.
+/// Add the container distributions of namespace `href` and the repositories that go with them to `impact`, and as
+/// `linked` each href of `made` that is not one of them: in another namespace, or one that the user cannot see.
 async fn distributions_in(c: &PulpClient, caps: &Capabilities, href: &str, made: &[String], impact: &mut NamespaceImpact) -> Result<()> {
     let q = [("fields", "pulp_href,name,namespace,repository".to_string())];
-    for d in c.list_all::<Value>(&c.api(DistKind::Container.collection()), &q, 100_000).await? {
-        if in_namespace(&d, href)? {
-            impact.distributions.push(text(&d, "name"));
-            let gone = deleted_with(c, caps, &d).await?;
+    let rows = c.list_all::<Value>(&c.api(DistKind::Container.collection()), &q, 100_000).await?;
+    let mut own = vec![];
+    for d in &rows {
+        if in_namespace(d, href)? {
+            own.push(text(d, "pulp_href"));
+            impact.distributions.push(text(d, "name"));
+            let gone = deleted_with(c, caps, d).await?;
             impact.repositories.extend(gone.filter(|g| !impact.repositories.iter().any(|r| r.href == g.href)));
-        } else if made.contains(&text(&d, "pulp_href")) {
-            impact.linked.push(text(&d, "name"));
         }
     }
+    let linked: Vec<String> = made.iter().filter(|h| !own.contains(h)).cloned().collect();
+    impact.linked = names_of(&linked, &rows);
     Ok(())
 }
 
