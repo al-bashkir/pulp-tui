@@ -384,7 +384,9 @@ Push repository keys: **v**, **o**, **i** and **B** as above, **K** sign, **e** 
 new version.
 
 Versions of a container repository: **o** content, **m** compare, **F** repair, **d** delete,
-**O** prune orphans (as for RPM, File and Deb).
+**O** prune orphans (as for RPM, File and Deb). The versions of a push repository are read-only:
+they have no **F** and no **d**. Pulp makes a new version with each push, and its access policy
+for push repository versions allows only list and read.
 
 The **Content** screen of a container version has the title `Container tags of <repository>@v<n>`.
 `t` cycles tags, manifests, blobs and signatures. **i** full JSON, **L** sets or unsets a label

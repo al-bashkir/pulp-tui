@@ -392,6 +392,14 @@ mod tests {
         assert!(Kind::Versions(None).item_actions(&json!({ "pulp_href": "/x/rpm/rpm/1/versions/1/" })).contains(&Act::Publish));
     }
 
+    /// Pulp's access policy of push repository versions allows only list and retrieve: no Repair, no Delete.
+    #[test]
+    fn a_push_repository_version_offers_no_repair_and_no_delete() {
+        let acts = |href: &str| Kind::Versions(None).item_actions(&json!({ "pulp_href": href }));
+        assert_eq!(acts(PUSH_V), [Act::Content, Act::Compare, Act::PruneOrphans, Act::Inspect]);
+        assert!(acts(SYNC_V).contains(&Act::Repair) && acts(SYNC_V).contains(&Act::Delete), "{:?}", acts(SYNC_V));
+    }
+
     #[test]
     fn container_action_keys_are_unique_and_avoid_list_keys() {
         let reserved = "jkgGhnprsSt q?:N/";

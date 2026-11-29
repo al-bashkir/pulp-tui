@@ -1083,6 +1083,10 @@ source in each image and its OpenAPI.
 * **One version of a push repository.** A distribution cannot serve it: Pulp answers HTTP 400
   ("cannot be distributed by specifying a ..."), in all three. The distribution form refuses it
   first.
+* **Versions of a push repository.** The access policy of push repository versions allows only
+  list and retrieve (`ContainerPushRepositoryVersionViewSet`, in all three), although the
+  OpenAPI lists `repair/` and delete: Pulp answers HTTP 403, also to admin. pulp-tui offers no
+  repair and no delete on them.
 * **Sign.** A repository with exactly one distribution signs for its base path and refuses
   `future_base_path`; with none or several, Pulp needs it, and it must match the base path of
   the distribution (`serializers.py`; 2.27.0 and 2.30.1 use `get_full_path`, which is domain

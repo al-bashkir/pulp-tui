@@ -1051,8 +1051,11 @@ impl Kind {
             actions.retain(|a| *a != Scan);
         }
         // A container version has no publication: nothing to publish, distribute, roll back to or restore here.
-        if matches!(self, Kind::Versions(_)) && RepoKind::from_href(&s(item, "pulp_href")).is_some() {
-            actions.retain(|a| matches!(a, Content | Compare | Repair | Delete | PruneOrphans | Inspect));
+        if matches!(self, Kind::Versions(_))
+            && let Some(k) = RepoKind::from_href(&s(item, "pulp_href"))
+        {
+            let changes = |a: &Act| matches!(a, Repair | Delete) && k.versions_writable();
+            actions.retain(|a| matches!(a, Content | Compare | PruneOrphans | Inspect) || changes(a));
         }
         if *self == Kind::ContentGuards && guard_type(&s(item, "pulp_href")) != "core/rbac" {
             actions.retain(|a| *a != GuardAccess);

@@ -69,6 +69,12 @@ impl RepoKind {
             RepoKind::Push => "{container_container_push_repository_version_href}repair/",
         }
     }
+    /// Whether Pulp repairs and deletes versions of this kind. Push repository versions are read-only: the access
+    /// policy of `ContainerPushRepositoryVersionViewSet` allows only list and retrieve (2.22.8, 2.27.0, 2.30.1), though
+    /// the OpenAPI lists repair and delete.
+    pub fn versions_writable(self) -> bool {
+        self == RepoKind::Sync
+    }
     /// The kind of a repository href or a repository version href; `None` for any other href.
     pub fn from_href(href: &str) -> Option<RepoKind> {
         [RepoKind::Sync, RepoKind::Push].into_iter().find(|k| href.contains(&format!("/{}", k.collection())))

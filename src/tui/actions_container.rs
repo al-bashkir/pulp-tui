@@ -1025,6 +1025,27 @@ mod tests {
         assert_eq!(app.screen, Screen::List(Kind::Container(ContainerScreen::Content { version: latest, kind: ContentKind::Tag })));
     }
 
+    /// The Repair and Delete keys start the repair form and the delete impact on a sync repository version, and do
+    /// nothing on a push repository version (Pulp allows only list and retrieve there).
+    #[tokio::test]
+    async fn repair_and_delete_keys_run_on_a_sync_version_and_not_on_a_push_version() {
+        use crate::tui::app::ListState;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let server = wiremock::MockServer::start().await;
+        let (mut app, _rx) = connected(&server).await;
+        for (repo, runs) in [("container", true), ("container-push", false)] {
+            let href = format!("{API}repositories/container/{repo}/1/");
+            let kind = Kind::Versions(Some((href.clone(), "ns/web".into())));
+            (app.screen, app.list) = (Screen::List(kind.clone()), ListState::new(kind));
+            app.list.items = vec![json!({ "pulp_href": format!("{href}versions/2/"), "number": 2 })];
+            for act in [Act::Repair, Act::Delete] {
+                (app.modal, app.jobs) = (None, vec![]);
+                app.handle_key(KeyEvent::new(KeyCode::Char(act.key()), KeyModifiers::NONE));
+                assert_eq!(app.modal.is_some() || !app.jobs.is_empty(), runs, "{repo} {act:?}");
+            }
+        }
+    }
+
     use crate::pulp::Capabilities;
     use crate::pulp::container::{RemoteKind, RepoKind};
     use crate::tui::actions::tests::{answer, bodies, fill_and_submit, get, page, set, settle};

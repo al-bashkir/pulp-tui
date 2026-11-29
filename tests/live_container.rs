@@ -376,6 +376,7 @@ async fn namespace_delete_names_everything_it_deletes() {
 
 /// Compare, Repair and Delete of container versions through the TUI. The pushed distribution follows its repository,
 /// so Pulp refuses the delete of the latest version and the TUI says why; an older version goes after the typed confirm.
+/// Where a push makes a push repository (older servers), its versions are read-only: no Repair, no Delete.
 #[tokio::test]
 async fn container_versions_compare_repair_and_delete_through_the_tui() {
     if !live_enabled() {
@@ -405,6 +406,14 @@ async fn container_versions_compare_repair_and_delete_through_the_tui() {
     let Some(Modal::Text { lines, .. }) = app.modal.take() else { panic!("no comparison: {:?}", texts(&app)) };
     assert!(lines.contains(&"+ tag 2".to_string()), "{lines:?}");
 
+    if RepoKind::from_href(&repo) == Some(RepoKind::Push) {
+        for v in [&newest, &oldest] {
+            let acts = app.available_actions(v);
+            assert!(!acts.contains(&Act::Repair) && !acts.contains(&Act::Delete), "a push version is read-only: {acts:?}");
+        }
+        drop_namespace(&c, &prefix).await;
+        return;
+    }
     run(&mut app, Act::Repair, newest.clone());
     fill(&mut app, &[]);
     settle(&mut app, &mut rx).await;
