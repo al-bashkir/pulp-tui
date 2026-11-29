@@ -108,9 +108,14 @@ fn confirm_on_latest(
 }
 
 /// Send `send` (a request that makes a new version of the repository of `version`), follow its task and move the Content
-/// screen that shows `version` to the new version. `label`: the task; `what`: the notice.
-fn new_version<Fut>(app: &mut App, version: String, label: String, what: String, send: impl FnOnce(PulpClient) -> Fut + Send + 'static)
-where
+/// screen that shows `version` to the new version. `label`: the task; `what`: the notice; `none`: the notice when the
+/// task makes no version (Pulp changed nothing).
+fn new_version<Fut>(
+    app: &mut App,
+    version: String,
+    (label, what, none): (String, String, String),
+    send: impl FnOnce(PulpClient) -> Fut + Send + 'static,
+) where
     Fut: Future<Output = anyhow::Result<Mutation>> + Send + 'static,
 {
     app.job(label.clone(), move |ctx| async move {
@@ -118,10 +123,16 @@ where
         ap(move |app| {
             follow(app, m, label, move |app, t| match t.created_matching("/versions/") {
                 Some(new) => show_new_version(app, &version, new, &what),
-                None => app.ok(format!("{what}: no new version (the latest version has it already)")),
+                None => app.ok(none),
             })
         })
     });
+}
+
+/// The notices of a request that removes something (Pulp refuses it when the latest version lacks it).
+fn removal(label: String, what: String) -> (String, String, String) {
+    let none = format!("{label}: no new version (the latest version lacks it)");
+    (label, what, none)
 }
 
 /// The Tag form of manifest `digest`, then the confirm.
@@ -133,10 +144,11 @@ fn tag_form(app: &mut App, version: String, digest: String) {
             let (tag, digest) = (tag.clone(), digest.clone());
             move |repo: &str| vec![format!("Tag manifest {digest:.19} as {tag} in a new version of {repo}.")]
         };
-        let (label, what) = (format!("tag {tag}"), format!("tagged {tag}"));
+        let none = format!("tagged {tag}: no new version (the latest version has it already)");
+        let notices = (format!("tag {tag}"), format!("tagged {tag}"), none);
         let a = container::Action::Tag { tag, digest };
         confirm_on_latest(app, version.clone(), "Tag manifest".into(), head, false, move |app, repo| {
-            new_version(app, version, label, what, move |c| async move { Ok(container::send(&c, &repo, &a).await?) })
+            new_version(app, version, notices, move |c| async move { Ok(container::send(&c, &repo, &a).await?) })
         });
         Ok(())
     });
@@ -148,9 +160,9 @@ fn untag(app: &mut App, version: String, tag: String) {
         move |repo: &str| vec![format!("Remove tag {tag} from {repo} in a new version; the manifest stays.")]
     };
     confirm_on_latest(app, version.clone(), "Remove tag".into(), head, false, move |app, repo| {
-        let (label, what) = (format!("untag {tag}"), format!("removed tag {tag}"));
+        let notices = removal(format!("untag {tag}"), format!("removed tag {tag}"));
         let a = container::Action::Untag { tag };
-        new_version(app, version, label, what, move |c| async move { Ok(container::send(&c, &repo, &a).await?) })
+        new_version(app, version, notices, move |c| async move { Ok(container::send(&c, &repo, &a).await?) })
     });
 }
 
@@ -167,9 +179,9 @@ fn remove_image(app: &mut App, version: String, digest: String) {
     };
     confirm_on_latest(app, version.clone(), "Remove image".into(), head, true, move |app, repo| {
         let container::Repo::Push(push) = repo else { return app.error("remove image needs a push repository") };
-        let (label, what) = (format!("remove image {digest:.19}"), format!("removed image {digest:.19}"));
+        let notices = removal(format!("remove image {digest:.19}"), format!("removed image {digest:.19}"));
         let a = container::PushAction::RemoveImage { digest };
-        new_version(app, version, label, what, move |c| async move { Ok(container::send_push(&c, &push, &a).await?) })
+        new_version(app, version, notices, move |c| async move { Ok(container::send_push(&c, &push, &a).await?) })
     });
 }
 
@@ -233,17 +245,19 @@ fn remove_signatures(app: &mut App, item: Value) {
             let key_id = key_id.clone();
             move |repo: &str| vec![format!("Remove the signatures of key {key_id} from {repo} in a new version.")]
         };
-        let (label, what) = (format!("remove signatures of {key_id}"), format!("removed the signatures of {key_id}"));
+        let notices = removal(format!("remove signatures of {key_id}"), format!("removed the signatures of {key_id}"));
         let (version, a) = (latest.clone(), container::PushAction::RemoveSignatures { key_id });
         confirm_on_latest(app, latest.clone(), "Remove signatures".into(), head, false, move |app, repo| {
             let container::Repo::Push(push) = repo else { return app.error("remove signatures needs a push repository") };
-            new_version(app, version, label, what, move |c| async move { Ok(container::send_push(&c, &push, &a).await?) })
+            new_version(app, version, notices, move |c| async move { Ok(container::send_push(&c, &push, &a).await?) })
         });
         Ok(())
     });
 }
 
-/// Remove `units` from the latest version of the repository of `version`: Pulp removes them with what only they use.
+/// Remove `units` from the latest version of the repository of `version`: Pulp removes them with what only they use
+/// (pulp_container `recursive_remove_content`: a removed tag takes its manifest, a removed list its manifests, each with
+/// its blobs and signatures; a manifest that a remaining tag or list names stays, also when it is one of `units`).
 fn remove_content(app: &mut App, version: String, units: Vec<String>) {
     if let Some(e) = missing_operation(app, "container remove", "remove/") {
         return app.error(e);
@@ -252,15 +266,18 @@ fn remove_content(app: &mut App, version: String, units: Vec<String>) {
     let head = move |repo: &str| {
         vec![
             format!("Remove {n} unit(s) from {repo} in a new version."),
-            "Pulp also removes what only they use: the tags of a removed manifest, and the manifests and blobs that nothing else in the version uses.".into(),
+            "Pulp also removes what only the removed units use: the manifest of a removed tag or the manifests of a removed list, with their blobs and signatures.".into(),
+            "A manifest that a remaining tag or list names stays.".into(),
         ]
     };
+    let label = format!("remove {n} unit(s)");
+    let none =
+        format!("{label}: no new version; Pulp removed nothing: a remaining tag or list names each unit, or the latest version lacks it");
+    let notices = (label, format!("removed {n} unit(s)"), none);
     confirm_on_latest(app, version.clone(), "Remove content".into(), head, false, move |app, repo| {
         let container::Repo::Sync(repo) = repo else { return app.error("a push repository has no remove/: remove an image instead") };
         let a = container::SyncAction::Remove(units);
-        new_version(app, version, format!("remove {n} unit(s)"), format!("removed {n} unit(s)"), move |c| async move {
-            Ok(container::send_sync(&c, &repo, &a).await?)
-        })
+        new_version(app, version, notices, move |c| async move { Ok(container::send_sync(&c, &repo, &a).await?) })
     });
 }
 
@@ -2045,7 +2062,8 @@ mod tests {
             lines,
             [
                 "Remove 2 unit(s) from ns/web in a new version.",
-                "Pulp also removes what only they use: the tags of a removed manifest, and the manifests and blobs that nothing else in the version uses."
+                "Pulp also removes what only the removed units use: the manifest of a removed tag or the manifests of a removed list, with their blobs and signatures.",
+                "A manifest that a remaining tag or list names stays."
             ]
         );
         assert_eq!(typed, None);
@@ -2055,6 +2073,39 @@ mod tests {
         assert_eq!(bodies(&server, "POST", &format!("{repo}remove/")).await, [json!({ "content_units": units })]);
         let notices: Vec<_> = app.notices.iter().map(|n| n.text.clone()).collect();
         assert!(notices.contains(&"removed 2 unit(s): now showing version 6".to_string()), "{notices:?}");
+    }
+
+    /// A task that made no version: Pulp removed nothing (`recursive_remove.py` keeps a manifest that a remaining tag or
+    /// list names), or the tag was there already (`tag.py`). Each action says which.
+    #[tokio::test]
+    async fn no_new_version_says_what_pulp_did_per_action() {
+        let repo = format!("{API}repositories/container/container/1/");
+        let manifest = json!({ "pulp_href": format!("{API}content/container/manifests/1/"), "digest": DIGEST });
+        for (act, action, fill, want) in [
+            (
+                Act::RemoveContent,
+                "remove/",
+                None,
+                "remove 1 unit(s): no new version; Pulp removed nothing: a remaining tag or list names each unit, or the latest version lacks it",
+            ),
+            (Act::Tag, "tag/", Some(("tag", "v1")), "tagged v1: no new version (the latest version has it already)"),
+        ] {
+            let (server, mut app, mut rx) = on_content(&repo, "ns/web", (5, 5, 6), ContentKind::Manifest, action).await;
+            let none = json!({ "pulp_href": format!("{API}tasks/1/"), "state": "completed", "created_resources": [] });
+            let r = wiremock::ResponseTemplate::new(200).set_body_json(none);
+            let at = wiremock::matchers::path(format!("{API}tasks/1/"));
+            wiremock::Mock::given(wiremock::matchers::method("GET")).and(at).respond_with(r).with_priority(1).mount(&server).await;
+            actions::run(&mut app, act, manifest.clone());
+            if let Some(kv) = fill {
+                fill_and_submit(&mut app, &[kv]);
+            }
+            settle(&mut app, &mut rx).await;
+            let Some(Modal::Confirm { on_yes: Some(yes), .. }) = app.modal.take() else { panic!("no confirm: {act:?}") };
+            yes(&mut app);
+            settle(&mut app, &mut rx).await;
+            let notices: Vec<_> = app.notices.iter().map(|n| n.text.clone()).collect();
+            assert!(notices.contains(&want.to_string()), "{act:?}: {notices:?}");
+        }
     }
 
     #[tokio::test]
