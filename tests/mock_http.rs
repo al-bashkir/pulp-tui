@@ -2063,3 +2063,22 @@ async fn namespace_impact_fails_when_a_pull_through_has_no_distributions() {
     let r = container::namespace_impact(&c, &Capabilities::default(), &json!({ "pulp_href": ns })).await;
     assert!(r.is_err(), "{:?}", r.map(|i| i.pull_through));
 }
+
+/// A label is set with its value and unset with the key alone, each on the unit's own `set_label/` or `unset_label/`.
+#[tokio::test]
+async fn labels_are_set_and_unset_on_one_unit() {
+    let server = MockServer::start().await;
+    let tag = format!("{API}content/container/tags/1/");
+    for (action, body) in [("set_label", json!({ "key": "k", "value": "v" })), ("unset_label", json!({ "key": "k" }))] {
+        Mock::given(method("POST"))
+            .and(path(format!("{tag}{action}/")))
+            .and(body_json(body))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "k": "v" })))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let c = client(&server, |_, _| {});
+    assert!(matches!(ops::set_label(&c, &tag, "k", Some("v")).await.unwrap(), Mutation::Object(_)));
+    ops::set_label(&c, &tag, "k", None).await.unwrap();
+}

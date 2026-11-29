@@ -500,3 +500,90 @@ async fn container_sync_from_the_pulp2_registry_through_the_tui() {
     cleanup(&c, &[&repo, remote.as_str().unwrap()]).await;
     drop_namespace(&up, &prefix).await;
 }
+
+/// The tag, untag, labels and remove-image actions of the Content screens through the TUI, on an image that `podman
+/// push` made. Remove image needs a push repository (`podman push` makes one on older servers only).
+#[tokio::test]
+async fn content_actions_through_the_tui() {
+    if !live_enabled() {
+        return;
+    }
+    let c = client();
+    let (mut app, mut rx) = app().await;
+    if !app.conn.as_ref().unwrap().caps.supports(Feature::Container) {
+        eprintln!("skipping: the server has no pulp_container plugin");
+        return;
+    }
+    let prefix = unique("it-ctr-act");
+    let path = format!("{prefix}/c");
+    push(PULP1, 1, &path, "1");
+    let repo = pushed(&c, &path).await["repository"].as_str().unwrap().to_string();
+    let content = async |app: &mut App, rx: &mut UnboundedReceiver<Msg>, kind| {
+        let version = latest(&c, &repo).await;
+        open_list(app, rx, Kind::Container(ContainerScreen::Content { version, kind }), "").await;
+    };
+
+    // Tag the manifest as `extra`: Pulp makes a new version and the screen moves to it.
+    content(&mut app, &mut rx, ContentKind::Manifest).await;
+    let manifest = app.list.items.first().cloned().unwrap_or_else(|| panic!("no manifest: {:?}", texts(&app)));
+    let before = latest(&c, &repo).await;
+    run(&mut app, Act::Tag, manifest.clone());
+    fill(&mut app, &[("tag", "extra")]);
+    settle(&mut app, &mut rx).await;
+    let (lines, typed) = yes(&mut app);
+    assert_eq!(typed, None, "{lines:?}");
+    settle_tasks(&mut app, &mut rx).await;
+    assert_eq!(tag_names(&c, &repo).await, ["1", "extra"]);
+    let after = latest(&c, &repo).await;
+    assert_ne!(before, after, "a new version");
+    assert_eq!(app.list.kind, Kind::Container(ContainerScreen::Content { version: after, kind: ContentKind::Manifest }));
+
+    // Untag `extra`; the manifest stays under tag `1`.
+    content(&mut app, &mut rx, ContentKind::Tag).await;
+    let extra = row(&app, "name", "extra").unwrap_or_else(|| panic!("no tag extra: {:?}", app.list.items));
+    run(&mut app, Act::Untag, extra);
+    settle(&mut app, &mut rx).await;
+    let (lines, typed) = yes(&mut app);
+    assert_eq!((typed, lines.len()), (None, 1), "{lines:?}");
+    settle_tasks(&mut app, &mut rx).await;
+    assert_eq!(tag_names(&c, &repo).await, ["1"]);
+
+    // Labels of tag `1`: set `k=v`, then unset it (older servers have no `set_label/` on content).
+    let caps = app.conn.as_ref().unwrap().caps.clone();
+    if caps.has_operation(ContentKind::Tag.label_endpoint(), "post") {
+        content(&mut app, &mut rx, ContentKind::Tag).await;
+        let tag = row(&app, "name", "1").unwrap_or_else(|| panic!("no tag 1: {:?}", app.list.items));
+        let labels = async |c: &PulpClient| c.get::<Value>(tag["pulp_href"].as_str().unwrap(), &[]).await.unwrap()["pulp_labels"].clone();
+        run(&mut app, Act::Labels, tag.clone());
+        fill(&mut app, &[("change", "set"), ("key", "k"), ("value", "v")]);
+        settle_tasks(&mut app, &mut rx).await;
+        assert_eq!(labels(&c).await, serde_json::json!({ "k": "v" }));
+        run(&mut app, Act::Labels, tag.clone());
+        fill(&mut app, &[("change", "unset"), ("key", "k")]);
+        settle_tasks(&mut app, &mut rx).await;
+        assert_eq!(labels(&c).await, serde_json::json!({}));
+    } else {
+        eprintln!("skipping the labels: the server has no {}", ContentKind::Tag.label_endpoint());
+    }
+
+    // Remove image: only a push repository has it.
+    if RepoKind::from_href(&repo) == Some(RepoKind::Push) {
+        content(&mut app, &mut rx, ContentKind::Manifest).await;
+        let manifest = app.list.items.first().cloned().unwrap_or_else(|| panic!("no manifest: {:?}", texts(&app)));
+        assert!(app.available_actions(&manifest).contains(&Act::RemoveImage));
+        run(&mut app, Act::RemoveImage, manifest);
+        settle(&mut app, &mut rx).await;
+        let (lines, typed) = yes(&mut app);
+        assert_eq!(typed, Some(path.clone()), "the typed name is the repository: {lines:?}");
+        settle_tasks(&mut app, &mut rx).await;
+        let q = [("repository_version", latest(&c, &repo).await)];
+        let left: Page<Value> = c.list(&c.api(ContentKind::Manifest.content_type().path), &q).await.unwrap();
+        assert_eq!(left.count, 0, "the latest version has no manifest: {:?}", left.results);
+    } else {
+        eprintln!("skipping remove image: podman push made a container repository, not a push repository ({repo})");
+    }
+
+    open_list(&mut app, &mut rx, Kind::Container(ContainerScreen::Namespaces), &prefix).await;
+    let ns = row(&app, "name", &prefix).unwrap_or_else(|| panic!("no namespace {prefix}: {:?}", app.list.items));
+    cleanup(&c, &[ns["pulp_href"].as_str().unwrap()]).await;
+}

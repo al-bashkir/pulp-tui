@@ -148,7 +148,13 @@ impl ContainerScreen {
             C::Remotes(_) | C::Distributions(_) => vec![Create, Edit, Delete, ObjectRoles, Inspect],
             // Pulp has no PATCH for a namespace.
             C::Namespaces => vec![Create, Delete, ObjectRoles, Inspect],
-            C::Content { .. } => vec![Inspect],
+            C::Content { kind: ContentKind::Tag, .. } => vec![Inspect, Untag, Labels],
+            // Remove image: only a push repository has `remove_image/`.
+            C::Content { version, kind: ContentKind::Manifest } if RepoKind::from_href(version) == Some(RepoKind::Push) => {
+                vec![Inspect, Tag, RemoveImage, Labels]
+            }
+            C::Content { kind: ContentKind::Manifest, .. } => vec![Inspect, Tag, Labels],
+            C::Content { .. } => vec![Inspect, Labels],
         }
     }
 }
@@ -385,7 +391,7 @@ mod tests {
         use ContainerScreen as C;
         assert_eq!(C::Repos(RepoKind::Push).actions(), [Act::Versions, Act::Content, Act::Edit, Act::ObjectRoles, Act::Inspect]);
         assert_eq!(C::Namespaces.actions(), [Act::Create, Act::Delete, Act::ObjectRoles, Act::Inspect]);
-        assert_eq!(C::Content { version: PUSH_V.into(), kind: ContentKind::Blob }.actions(), [Act::Inspect]);
+        assert_eq!(C::Content { version: PUSH_V.into(), kind: ContentKind::Blob }.actions(), [Act::Inspect, Act::Labels]);
     }
 
     #[test]

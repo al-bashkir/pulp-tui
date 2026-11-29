@@ -1,8 +1,9 @@
 //! pulp_container actions: the container screens and the container rows of the Versions screen.
 
 use super::actions::{
-    ap, caps, confirm_mirror, guard_options, read_guard_names, remote_fields, remote_policies, repair, repo_body, retain_keep,
-    retained_away, save_remote, served_by, submit, sync_history, tuning_fields, url_change_lines, version_compare, version_delete_dialog,
+    ap, caps, confirm_mirror, follow, goes_lines, guard_options, latest_goes, read_guard_names, remote_fields, remote_policies, repair,
+    repo_body, retain_keep, retained_away, save_remote, served_by, show_new_version, submit, sync_history, tuning_fields, url_change_lines,
+    version_compare, version_delete_dialog,
 };
 use super::app::{App, Ctx};
 use super::form::{Field, FieldKind, Form, Source, format_labels, parse_labels};
@@ -10,9 +11,11 @@ use super::kinds::{Act, Kind, s, short};
 use super::kinds_container::{ContainerPick, ContainerScreen};
 use crate::pulp::client::Page;
 use crate::pulp::container::{self, ContentKind, DistKind, RemoteKind, RepoKind};
-use crate::pulp::ops::version_number;
-use crate::pulp::{Capabilities, PulpClient};
+use crate::pulp::ops::{self, repo_of_version, version_number};
+use crate::pulp::{Capabilities, Mutation, PulpClient};
+use anyhow::anyhow;
 use serde_json::{Value, json};
+use std::future::Future;
 
 pub fn run(app: &mut App, screen: ContainerScreen, act: Act, item: Value) {
     match (screen, act) {
@@ -28,8 +31,138 @@ pub fn run(app: &mut App, screen: ContainerScreen, act: Act, item: Value) {
         (ContainerScreen::Remotes(kind), act) => remote_action(app, kind, act, item),
         (ContainerScreen::Distributions(kind), act) => dist_action(app, kind, act, item),
         (ContainerScreen::Namespaces, act) => namespace_action(app, act, item),
+        (ContainerScreen::Content { version, kind }, act) => content_action(app, version, kind, act, item),
+    }
+}
+
+/// An action on a unit of a container Content screen that shows `version`.
+fn content_action(app: &mut App, version: String, kind: ContentKind, act: Act, item: Value) {
+    match act {
+        Act::Tag => tag_form(app, version, s(&item, "digest")),
+        Act::Untag => untag(app, version, s(&item, "name")),
+        Act::RemoveImage => remove_image(app, version, s(&item, "digest")),
+        Act::Labels => labels_form(app, kind, s(&item, "pulp_href")),
         _ => {}
     }
+}
+
+/// Run `go` with the repository of `version` after a confirm: `head(name)` first, then a NOTE when `version` is not
+/// the latest (Pulp makes the new version from the latest one) and the lines of `goes_lines` when the new version makes
+/// Pulp delete the current one. The confirm is typed (the repository name) when `typed` or when a version goes.
+fn confirm_on_latest(
+    app: &mut App,
+    version: String,
+    title: String,
+    head: impl FnOnce(&str) -> Vec<String> + Send + 'static,
+    typed: bool,
+    go: impl FnOnce(&mut App, container::Repo) + Send + 'static,
+) {
+    let href = repo_of_version(&version);
+    app.job(format!("read repository {}", short(&href)), move |ctx| async move {
+        let repo = container::Repo::parse(&href).ok_or_else(|| anyhow!("not a container repository: {href}"))?;
+        let r: Value = ctx.client.get(&href, &[]).await?;
+        let (name, latest) = (s(&r, "name"), s(&r, "latest_version_href"));
+        let mut lines = head(&name);
+        if latest != version {
+            let (now, shown) = (version_number(&latest), version_number(&version));
+            lines.push(format!("NOTE: this changes the LATEST version {now} of {name}, not the version {shown} shown here."));
+        }
+        let goes = latest_goes(&ctx, &r, 1).await?;
+        lines.extend(goes.into_iter().flat_map(|retain| goes_lines(&name, retain, "The content that leaves the new version")));
+        ap(move |app| {
+            let go = move |app: &mut App| go(app, repo);
+            if typed || goes.is_some() { app.confirm_danger(title, lines, &name, go) } else { app.confirm(title, lines, go) }
+        })
+    });
+}
+
+/// Send `send` (a request that makes a new version of the repository of `version`), follow its task and move the Content
+/// screen that shows `version` to the new version. `label`: the task; `what`: the notice.
+fn new_version<Fut>(app: &mut App, version: String, label: String, what: String, send: impl FnOnce(PulpClient) -> Fut + Send + 'static)
+where
+    Fut: Future<Output = anyhow::Result<Mutation>> + Send + 'static,
+{
+    app.job(label.clone(), move |ctx| async move {
+        let m = send(ctx.client.clone()).await?;
+        ap(move |app| {
+            follow(app, m, label, move |app, t| match t.created_matching("/versions/") {
+                Some(new) => show_new_version(app, &version, new, &what),
+                None => app.ok(format!("{what}: no new version (the latest version has it already)")),
+            })
+        })
+    });
+}
+
+/// The Tag form of manifest `digest`, then the confirm.
+fn tag_form(app: &mut App, version: String, digest: String) {
+    let tag = Field::text("tag", "Tag").required().help("a tag of this name on another manifest moves to this one");
+    app.form(Form::new(format!("Tag manifest {digest:.19}"), vec![tag]), move |app, f| {
+        let (tag, digest, version) = (f.get("tag").to_string(), digest.clone(), version.clone());
+        let head = {
+            let (tag, digest) = (tag.clone(), digest.clone());
+            move |repo: &str| vec![format!("Tag manifest {digest:.19} as {tag} in a new version of {repo}.")]
+        };
+        let (label, what) = (format!("tag {tag}"), format!("tagged {tag}"));
+        let a = container::Action::Tag { tag, digest };
+        confirm_on_latest(app, version.clone(), "Tag manifest".into(), head, false, move |app, repo| {
+            new_version(app, version, label, what, move |c| async move { Ok(container::send(&c, &repo, &a).await?) })
+        });
+        Ok(())
+    });
+}
+
+fn untag(app: &mut App, version: String, tag: String) {
+    let head = {
+        let tag = tag.clone();
+        move |repo: &str| vec![format!("Remove tag {tag} from {repo} in a new version; the manifest stays.")]
+    };
+    confirm_on_latest(app, version.clone(), "Remove tag".into(), head, false, move |app, repo| {
+        let (label, what) = (format!("untag {tag}"), format!("removed tag {tag}"));
+        let a = container::Action::Untag { tag };
+        new_version(app, version, label, what, move |c| async move { Ok(container::send(&c, &repo, &a).await?) })
+    });
+}
+
+/// Remove image `digest` from a push repository: the typed repository name first (it removes more than the manifest).
+fn remove_image(app: &mut App, version: String, digest: String) {
+    let head = {
+        let digest = digest.clone();
+        move |repo: &str| {
+            vec![
+                format!("Remove image {digest:.19} from push repository {repo} in a new version:"),
+                "the manifest, its tags and signatures, and the blobs and manifests that nothing else in the version uses.".into(),
+            ]
+        }
+    };
+    confirm_on_latest(app, version.clone(), "Remove image".into(), head, true, move |app, repo| {
+        let container::Repo::Push(push) = repo else { return app.error("remove image needs a push repository") };
+        let (label, what) = (format!("remove image {digest:.19}"), format!("removed image {digest:.19}"));
+        let a = container::PushAction::RemoveImage { digest };
+        new_version(app, version, label, what, move |c| async move { Ok(container::send_push(&c, &push, &a).await?) })
+    });
+}
+
+/// The Labels form of the unit `href`: set a label (key and value) or unset it (key).
+fn labels_form(app: &mut App, kind: ContentKind, href: String) {
+    let endpoint = kind.label_endpoint();
+    if caps(app).is_some_and(|c| !c.has_operation(endpoint, "post")) {
+        return app.error(format!("not supported by this server: labels on container {} ({endpoint})", kind.content_type().label));
+    }
+    let fields = vec![
+        Field::new("change", "Change", FieldKind::Choice(vec!["set".into(), "unset".into()])),
+        Field::text("key", "Key").required(),
+        Field::text("value", "Value").help("set: the value of the label; unset: not used"),
+    ];
+    app.form(Form::new(format!("Labels of {}", short(&href)), fields), move |app, f| {
+        let (change, key, value) = (f.get("change").to_string(), f.get("key").to_string(), f.get("value").to_string());
+        let set = change == "set";
+        if set && value.is_empty() {
+            return Err("Value is required to set a label".into());
+        }
+        let (label, href) = (format!("label {key} {change} on {}", short(&href)), href.clone());
+        submit(app, label, move |c| async move { Ok(ops::set_label(&c, &href, &key, set.then_some(value.as_str())).await?) });
+        Ok(())
+    });
 }
 
 /// Form of a new namespace. `labels` is `pulp_labels`: it stays only when the server's schema has it.
@@ -1352,5 +1485,153 @@ mod tests {
             submit(&mut app, &form),
             Err("web has no default remote: pick a remote, or set the default remote with Edit".to_string())
         );
+    }
+
+    const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    /// An app on the Content screen `kind` of version `shown` of the repository `repo` (name `name`, latest version
+    /// `latest`); the server answers the repository read and the POST `action` with a task that made `made`.
+    async fn on_content(
+        repo: &str,
+        name: &str,
+        (shown, latest, made): (u32, u32, u32),
+        kind: ContentKind,
+        action: &str,
+    ) -> (wiremock::MockServer, crate::tui::app::App, Rx) {
+        use crate::tui::app::{ListState, Screen};
+        let server = wiremock::MockServer::start().await;
+        let v = |n: u32| format!("{repo}versions/{n}/");
+        get(&server, repo, json!({ "pulp_href": repo, "name": name, "latest_version_href": v(latest) })).await;
+        answer(&server, "POST", &format!("{repo}{action}"), 202, json!({ "task": format!("{API}tasks/1/") })).await;
+        let done = json!({ "pulp_href": format!("{API}tasks/1/"), "state": "completed", "created_resources": [v(made)] });
+        get(&server, &format!("{API}tasks/1/"), done).await;
+        let (mut app, rx) = connected(&server).await;
+        let k = Kind::Container(ContainerScreen::Content { version: v(shown), kind });
+        (app.screen, app.list) = (Screen::List(k.clone()), ListState::new(k));
+        (server, app, rx)
+    }
+
+    #[tokio::test]
+    async fn untag_from_an_older_version_says_it_changes_the_latest() {
+        use crate::tui::app::Screen;
+        let repo = format!("{API}repositories/container/container/1/");
+        let (server, mut app, mut rx) = on_content(&repo, "ns/web", (3, 5, 6), ContentKind::Tag, "untag/").await;
+        actions::run(&mut app, Act::Untag, json!({ "pulp_href": "/t/1/", "name": "1" }));
+        settle(&mut app, &mut rx).await;
+        let Some(Modal::Confirm { lines, typed, on_yes: Some(yes), .. }) = app.modal.take() else { panic!("no confirm") };
+        assert_eq!(
+            lines,
+            [
+                "Remove tag 1 from ns/web in a new version; the manifest stays.",
+                "NOTE: this changes the LATEST version 5 of ns/web, not the version 3 shown here."
+            ]
+        );
+        assert_eq!(typed, None);
+        assert!(bodies(&server, "POST", &format!("{repo}untag/")).await.is_empty(), "nothing is sent before a yes");
+        yes(&mut app);
+        settle(&mut app, &mut rx).await;
+        assert_eq!(bodies(&server, "POST", &format!("{repo}untag/")).await, [json!({ "tag": "1" })]);
+        let v6 = format!("{repo}versions/6/");
+        assert_eq!(app.screen, Screen::List(Kind::Container(ContainerScreen::Content { version: v6, kind: ContentKind::Tag })));
+        let notices: Vec<_> = app.notices.iter().map(|n| n.text.clone()).collect();
+        assert!(notices.contains(&"removed tag 1: now showing version 6".to_string()), "{notices:?}");
+    }
+
+    #[tokio::test]
+    async fn tag_sends_the_name_and_the_digest_and_names_no_note_on_the_latest_version() {
+        let repo = format!("{API}repositories/container/container/1/");
+        let (server, mut app, mut rx) = on_content(&repo, "ns/web", (5, 5, 6), ContentKind::Manifest, "tag/").await;
+        actions::run(&mut app, Act::Tag, json!({ "pulp_href": "/m/1/", "digest": DIGEST }));
+        fill_and_submit(&mut app, &[("tag", "v2")]);
+        settle(&mut app, &mut rx).await;
+        let Some(Modal::Confirm { lines, typed, on_yes: Some(yes), .. }) = app.modal.take() else { panic!("no confirm") };
+        assert_eq!(lines, ["Tag manifest sha256:0123456789ab as v2 in a new version of ns/web."]);
+        assert_eq!(typed, None);
+        yes(&mut app);
+        settle(&mut app, &mut rx).await;
+        assert_eq!(bodies(&server, "POST", &format!("{repo}tag/")).await, [json!({ "tag": "v2", "digest": DIGEST })]);
+    }
+
+    #[tokio::test]
+    async fn remove_image_needs_the_typed_repository_name() {
+        let repo = format!("{API}repositories/container/container-push/1/");
+        let (server, mut app, mut rx) = on_content(&repo, "ns/p", (2, 2, 3), ContentKind::Manifest, "remove_image/").await;
+        actions::run(&mut app, Act::RemoveImage, json!({ "pulp_href": "/m/1/", "digest": DIGEST }));
+        settle(&mut app, &mut rx).await;
+        let Some(Modal::Confirm { lines, typed, on_yes: Some(yes), .. }) = app.modal.take() else { panic!("no confirm") };
+        assert_eq!(
+            lines,
+            [
+                "Remove image sha256:0123456789ab from push repository ns/p in a new version:",
+                "the manifest, its tags and signatures, and the blobs and manifests that nothing else in the version uses."
+            ]
+        );
+        assert_eq!(typed.as_deref(), Some("ns/p"));
+        yes(&mut app);
+        settle(&mut app, &mut rx).await;
+        assert_eq!(bodies(&server, "POST", &format!("{repo}remove_image/")).await, [json!({ "digest": DIGEST })]);
+    }
+
+    #[test]
+    fn remove_image_is_offered_on_push_manifests_only() {
+        let on = |repo: &str, kind| ContainerScreen::Content { version: format!("{repo}versions/1/"), kind }.actions();
+        let (push, sync) = ("/pulp/api/v3/repositories/container/container-push/1/", "/pulp/api/v3/repositories/container/container/1/");
+        assert_eq!(on(push, ContentKind::Manifest), [Act::Inspect, Act::Tag, Act::RemoveImage, Act::Labels]);
+        assert_eq!(on(sync, ContentKind::Manifest), [Act::Inspect, Act::Tag, Act::Labels]);
+        assert_eq!(on(push, ContentKind::Tag), [Act::Inspect, Act::Untag, Act::Labels]);
+        for kind in [ContentKind::Blob, ContentKind::Signature] {
+            assert_eq!(on(push, kind), [Act::Inspect, Act::Labels]);
+        }
+    }
+
+    #[tokio::test]
+    async fn read_only_mode_hides_the_container_content_actions() {
+        let server = wiremock::MockServer::start().await;
+        let (mut app, _rx) = connected(&server).await;
+        let p = crate::config::Profile { url: server.uri(), auth: crate::config::AuthMethod::None, read_only: true, ..Default::default() };
+        app.conn.as_mut().unwrap().client = crate::pulp::PulpClient::new("lab", &p, &app.cfg.settings).unwrap();
+        let mut caps = Capabilities::default();
+        caps.versions.insert("container".into(), "2.30.1".into());
+        app.conn.as_mut().unwrap().caps = caps.into();
+        let version = format!("{API}repositories/container/container-push/1/versions/1/");
+        for kind in ContentKind::ALL {
+            app.list.kind = Kind::Container(ContainerScreen::Content { version: version.clone(), kind });
+            assert_eq!(app.available_actions(&json!({ "pulp_href": "/x/1/" })), [Act::Inspect], "{kind:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn labels_are_set_and_unset_by_the_form_and_gated_by_the_endpoint() {
+        let tag = format!("{API}content/container/tags/1/");
+        let version = format!("{API}repositories/container/container/1/versions/1/");
+        let server = wiremock::MockServer::start().await;
+        answer(&server, "POST", &format!("{tag}set_label/"), 200, json!({ "k": "v" })).await;
+        answer(&server, "POST", &format!("{tag}unset_label/"), 200, json!({})).await;
+        let (mut app, mut rx) = connected(&server).await;
+        app.list.kind = Kind::Container(ContainerScreen::Content { version, kind: ContentKind::Tag });
+        let row = json!({ "pulp_href": tag, "name": "1" });
+        actions::run(&mut app, Act::Labels, row.clone());
+        fill_and_submit(&mut app, &[("change", "set"), ("key", "k"), ("value", "v")]);
+        settle(&mut app, &mut rx).await;
+        actions::run(&mut app, Act::Labels, row.clone());
+        fill_and_submit(&mut app, &[("change", "unset"), ("key", "k")]);
+        settle(&mut app, &mut rx).await;
+        assert_eq!(bodies(&server, "POST", &format!("{tag}set_label/")).await, [json!({ "key": "k", "value": "v" })]);
+        assert_eq!(bodies(&server, "POST", &format!("{tag}unset_label/")).await, [json!({ "key": "k" })]);
+        let notices: Vec<_> = app.notices.iter().map(|n| n.text.clone()).collect();
+        assert!(notices.contains(&"label k set on 1: done".to_string()), "{notices:?}");
+
+        // An empty value is refused in the form; a server without the endpoint gets the usual message.
+        actions::run(&mut app, Act::Labels, row.clone());
+        let Some(Modal::Form { mut form, mut submit }) = app.modal.take() else { panic!("no form") };
+        form.fields.iter_mut().find(|f| f.key == "key").unwrap().value = "k".into();
+        assert_eq!(submit(&mut app, &form), Err("Value is required to set a label".to_string()));
+        let mut caps = Capabilities::default();
+        caps.paths.insert("content/container/tags/".into());
+        app.conn.as_mut().unwrap().caps = caps.into();
+        actions::run(&mut app, Act::Labels, row);
+        assert!(app.modal.is_none());
+        let last = app.notices.back().map(|n| n.text.clone());
+        assert_eq!(last.as_deref(), Some("not supported by this server: labels on container tags ({container_tag_href}set_label/)"));
     }
 }

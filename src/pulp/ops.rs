@@ -789,6 +789,14 @@ pub async fn add_content(c: &PulpClient, repo: &str, units: Vec<String>) -> Resu
     c.post(&format!("{repo}modify/"), &json!({ "add_content_units": units })).await
 }
 
+/// Set label `key` of the content unit `href` to `value`, or unset it (`None`); Pulp answers at once, no task.
+pub async fn set_label(c: &PulpClient, href: &str, key: &str, value: Option<&str>) -> Result<Mutation> {
+    match value {
+        Some(v) => c.post(&format!("{href}set_label/"), &json!({ "key": key, "value": v })).await,
+        None => c.post(&format!("{href}unset_label/"), &json!({ "key": key })).await,
+    }
+}
+
 /// A new latest version of `repo` with the content of its older `version`. Pulp makes no version when
 /// the latest one already has that content.
 pub async fn restore_version(c: &PulpClient, repo: &str, version: &str) -> Result<Mutation> {

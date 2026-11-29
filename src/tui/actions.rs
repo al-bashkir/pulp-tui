@@ -4,6 +4,7 @@
 use super::app::{App, Apply, Ctx, Level, Screen, item_key};
 use super::form::{Field, FieldKind, Form, Source, format_labels, parse_labels};
 use super::kinds::{Act, Kind, s, short};
+use super::kinds_container::ContainerScreen;
 use crate::config::{AuthMethod, Database, LOCAL_DATABASE, Profile};
 use crate::filters::{FilterRule, Selector, filter_help, parse_rules};
 use crate::pulp::client::Page;
@@ -51,7 +52,7 @@ fn submitted(app: &mut App, m: Mutation, label: &str) {
 }
 
 /// `submitted`, then wait for the task in a second job and give the finished task to `done`.
-fn follow(app: &mut App, m: Mutation, label: String, done: impl FnOnce(&mut App, Task) + Send + 'static) {
+pub(super) fn follow(app: &mut App, m: Mutation, label: String, done: impl FnOnce(&mut App, Task) + Send + 'static) {
     let Mutation::Task(h) = &m else { return submitted(app, m, &label) };
     let h = h.clone();
     submitted(app, m, &label);
@@ -134,14 +135,21 @@ fn content_removed(app: &mut App, old: &str, n: usize, made: &[Option<String>]) 
 
 /// A task made version `new` of the repository of `old`: a Content screen that still shows `old` moves to it. The
 /// notice starts with `what`.
-fn show_new_version(app: &mut App, old: &str, new: String, what: &str) {
+pub(super) fn show_new_version(app: &mut App, old: &str, new: String, what: &str) {
     let v = version_number(&new);
-    match &app.screen {
-        Screen::List(Kind::Content { version, ctype }) if version == old => {
-            app.replace(Kind::Content { version: new, ctype: *ctype });
+    let moved = match &app.screen {
+        Screen::List(Kind::Content { version, ctype }) if version == old => Some(Kind::Content { version: new.clone(), ctype: *ctype }),
+        Screen::List(Kind::Container(ContainerScreen::Content { version, kind })) if version == old => {
+            Some(Kind::Container(ContainerScreen::Content { version: new.clone(), kind: *kind }))
+        }
+        _ => None,
+    };
+    match moved {
+        Some(k) => {
+            app.replace(k);
             app.ok(format!("{what}: now showing version {v}"));
         }
-        _ => app.ok(format!("{what}: new version {v}")),
+        None => app.ok(format!("{what}: new version {v}")),
     }
 }
 
@@ -363,7 +371,7 @@ fn mirror_lines(goes: &[String], complete: bool, files: &[String], gits: &[Strin
 /// versions that no distribution serves (`protected_versions`) and deletes the others. The retention when the next
 /// `versions` new versions make Pulp delete the current version of the repository `r`: retention `versions` or less
 /// and no distribution serves it.
-async fn latest_goes(ctx: &Ctx, r: &Value, versions: usize) -> anyhow::Result<Option<u64>> {
+pub(super) async fn latest_goes(ctx: &Ctx, r: &Value, versions: usize) -> anyhow::Result<Option<u64>> {
     // Version 0 is empty: its delete loses no content.
     let latest = r["latest_version_href"].as_str().filter(|v| version_number(v) > 0);
     let retain = r["retain_repo_versions"].as_u64().filter(|k| *k as usize <= versions);
@@ -382,7 +390,7 @@ pub(super) async fn protectors(ctx: &Ctx, version: &str) -> anyhow::Result<Vec<(
 }
 
 /// The confirm lines when the next `retain` new versions make Pulp delete the current version of `names` (`latest_goes`).
-fn goes_lines(names: &str, retain: u64, what: &str) -> Vec<String> {
+pub(super) fn goes_lines(names: &str, retain: u64, what: &str) -> Vec<String> {
     let after = if retain == 1 { "the new version".to_string() } else { format!("{retain} new versions") };
     vec![
         format!(

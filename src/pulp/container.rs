@@ -326,9 +326,58 @@ impl SyncAction {
     }
 }
 
+/// POST `request` (the path after the repository href, and the body) to repository `href`.
+async fn post_to(c: &PulpClient, href: &str, (path, body): (&str, Value)) -> Result<Mutation> {
+    c.post(&format!("{href}{path}"), &body).await
+}
+
 pub async fn send_sync(c: &PulpClient, repo: &SyncRepo, a: &SyncAction) -> Result<Mutation> {
-    let (path, body) = a.request();
-    c.post(&format!("{}{path}", repo.href()), &body).await
+    post_to(c, repo.href(), a.request()).await
+}
+
+/// A request to a repository of either kind that makes a new version from its latest version, in a task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Tag manifest `digest` as `tag`; a tag of that name on another manifest moves to it.
+    Tag {
+        tag: String,
+        digest: String,
+    },
+    Untag {
+        tag: String,
+    },
+}
+
+impl Action {
+    pub fn request(&self) -> (&'static str, Value) {
+        match self {
+            Action::Tag { tag, digest } => ("tag/", json!({ "tag": tag, "digest": digest })),
+            Action::Untag { tag } => ("untag/", json!({ "tag": tag })),
+        }
+    }
+}
+
+/// A request that only a push repository has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PushAction {
+    /// The manifest, its tags and signatures, and the blobs and manifests that nothing else in the version uses.
+    RemoveImage { digest: String },
+}
+
+impl PushAction {
+    pub fn request(&self) -> (&'static str, Value) {
+        match self {
+            PushAction::RemoveImage { digest } => ("remove_image/", json!({ "digest": digest })),
+        }
+    }
+}
+
+pub async fn send(c: &PulpClient, repo: &Repo, a: &Action) -> Result<Mutation> {
+    post_to(c, repo.href(), a.request()).await
+}
+
+pub async fn send_push(c: &PulpClient, repo: &PushRepo, a: &PushAction) -> Result<Mutation> {
+    post_to(c, repo.href(), a.request()).await
 }
 
 /// A container repository whose kind is known: parse the href once, then match on the kind.
@@ -466,6 +515,16 @@ mod tests {
         assert_eq!(key(ContentKind::Signature, json!({ "name": "sha256:ab@sig" })), "signature sha256:ab@sig");
         assert_eq!(CONTENT_TYPES.iter().map(|c| c.path).collect::<Vec<_>>(), ContentKind::ALL.map(|k| k.content_type().path));
         assert_eq!((ContentKind::Tag.next(), ContentKind::Signature.next()), (ContentKind::Manifest, ContentKind::Tag));
+    }
+
+    #[test]
+    fn tag_untag_and_remove_image_requests() {
+        assert_eq!(
+            Action::Tag { tag: "v1".into(), digest: "sha256:ab".into() }.request(),
+            ("tag/", json!({ "tag": "v1", "digest": "sha256:ab" }))
+        );
+        assert_eq!(Action::Untag { tag: "v1".into() }.request(), ("untag/", json!({ "tag": "v1" })));
+        assert_eq!(PushAction::RemoveImage { digest: "sha256:ab".into() }.request(), ("remove_image/", json!({ "digest": "sha256:ab" })));
     }
 
     #[test]

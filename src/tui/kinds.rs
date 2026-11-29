@@ -267,6 +267,13 @@ pub enum Act {
     MigrateStorage,
     /// Who holds which role on the object, my permissions on it; add or remove a role (`{href}list_roles/`, ...).
     ObjectRoles,
+    /// Container: a tag on a manifest, or no tag, in a new version (`tag/`, `untag/`).
+    Tag,
+    Untag,
+    /// Container push repository: a manifest and what only it uses, in a new version (`remove_image/`).
+    RemoveImage,
+    /// Container: set or unset a label of one content unit (`set_label/`, `unset_label/`).
+    Labels,
     /// In no `actions()` list: offered on Connect and save; here so that `mutates` classifies them.
     MigrateDb,
     CopyDb,
@@ -284,7 +291,7 @@ impl Act {
             SyncHistory | ReplicationHistory => 'H',
             Versions | CvVersions => 'v',
             Content | Connect | Members | Exports | Imports => 'o',
-            Upload | Unpromote => 'u',
+            Upload | Unpromote | Untag => 'u',
             Publish | CvPublish | PurgeTasks => 'P',
             Distribute | CvDrift => 'D',
             CopyContent => 'C',
@@ -294,10 +301,10 @@ impl Act {
             Rollback => 'b',
             CopyUrl => 'y',
             Verify | Scan => 'V',
-            CancelTask => 'X',
+            CancelTask | RemoveImage => 'X',
             DismissTasks => 'z',
             WatchTask => 'W',
-            TestProfile => 'T',
+            TestProfile | Tag => 'T',
             StoreSecret => 'K',
             ExportCv | Export => 'E',
             ImportCv | Import => 'I',
@@ -308,7 +315,7 @@ impl Act {
             Promote | MigrateDb | CreateModule | MigrateStorage => 'M',
             CopyDb => 'Y',
             Resume | Replicate | Roles | Restore | Refresh | Reclaim | ResetPolicy => 'R',
-            ToggleProtected => 'L',
+            ToggleProtected | Labels => 'L',
             ToggleActive | UploadAdvisory => 'A',
             BreakLock | UploadComps => 'U',
             PruneOrphans | PrunePackages => 'O',
@@ -391,6 +398,10 @@ impl Act {
             GuardAccess => "Download access (users, groups)",
             MigrateStorage => "Migrate the storage backend (copies all artifacts)",
             ObjectRoles => "Object roles (who may do what; my permissions)",
+            Tag => "Tag this manifest (new version)",
+            Untag => "Remove this tag (new version)",
+            RemoveImage => "Remove this image (new version)",
+            Labels => "Set or unset a label",
             MigrateDb => "Migrate database",
             CopyDb => "Copy Content View data",
         }
