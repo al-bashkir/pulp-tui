@@ -115,7 +115,17 @@ impl DistKind {
     pub fn schema(self) -> &'static str {
         DIST_NAMES[self as usize].schema
     }
+    /// The base path that the marker label of pull-through distribution `d` keeps; None for a container distribution
+    /// and for a row without the label (pulp_container 2.27 and older have none).
+    pub fn marked_path(self, d: &Value) -> Option<&str> {
+        d["pulp_labels"][PULL_THROUGH_LABEL].as_str().filter(|_| self == DistKind::PullThrough)
+    }
 }
+
+/// The label in which pulp_container 2.30 keeps the base path of a pull-through distribution (`serializers.py`: it sets
+/// `base_path` to a UUID). It finds the distribution of a pull by the label (`pull_through.py`), refuses a base path
+/// change and `set_label`/`unset_label` of the label, but takes a PATCH of `pulp_labels` without it.
+pub const PULL_THROUGH_LABEL: &str = "pulp_container.pull_through";
 
 /// The content types of a container repository version, in the order of `CONTENT_TYPES`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

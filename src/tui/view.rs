@@ -255,6 +255,8 @@ fn detail_lines(kind: &Kind, v: &serde_json::Value) -> Vec<String> {
         }
         Kind::Container(ContainerScreen::Distributions(DistKind::PullThrough)) => {
             let n = v["distributions"].as_array().map_or(0, Vec::len);
+            let label = crate::pulp::container::PULL_THROUGH_LABEL;
+            out.extend(DistKind::PullThrough.marked_path(v).map(|p| format!("Base path: {p} (Pulp keeps it in the label {label})")));
             out.extend([
                 format!("Remote: {}", kinds::short(&s(v, "remote"))),
                 format!("Created distributions: {n} (they go with it)"),
@@ -731,6 +733,8 @@ mod tests {
         assert_eq!(details(DistKind::Container, serde_json::json!({ "registry_path": path }))[2], "UNBOUND: serves nothing");
         let pull = serde_json::json!({ "remote": "/pulp/api/v3/remotes/container/pull-through/0190eeee-1/", "distributions": ["/d/1/"] });
         assert_eq!(&details(DistKind::PullThrough, pull)[..3], ["Remote: 0190eeee-1", "Created distributions: 1 (they go with it)", ""]);
+        let marked = serde_json::json!({ "base_path": "6f1c-uuid", "pulp_labels": { "pulp_container.pull_through": "hub" } });
+        assert_eq!(details(DistKind::PullThrough, marked)[0], "Base path: hub (Pulp keeps it in the label pulp_container.pull_through)");
     }
 
     #[test]

@@ -723,8 +723,10 @@ fn dist_action(app: &mut App, kind: DistKind, act: Act, item: Value) {
         Act::Create | Act::Edit => {
             let edit = act == Act::Edit;
             let form = dist_form(kind, caps(app).as_deref(), edit.then_some(&item));
+            let marked = kind.marked_path(&item).map(String::from);
             app.form(form, move |app, f| {
                 let b = dist_body(f, edit)?;
+                keep_marker(&b, marked.as_deref())?;
                 let bind = if kind == DistKind::Container { dist_bind(f, edit)? } else { None };
                 let label = format!("{} distribution {}", if edit { "update" } else { "create" }, f.get("name"));
                 dist_save(app, kind, edit.then(|| (href.clone(), name.clone())), b, bind, guard_options(f), label);
@@ -748,10 +750,10 @@ fn dist_action(app: &mut App, kind: DistKind, act: Act, item: Value) {
 /// `repository_version`, so they stay.
 fn dist_form(kind: DistKind, caps: Option<&Capabilities>, item: Option<&Value>) -> Form {
     let v = item.cloned().unwrap_or(Value::Null);
-    let mut fields = vec![
-        Field::text("name", "Name").required().value(s(&v, "name")),
-        Field::text("base_path", "Base path").required().value(s(&v, "base_path")),
-    ];
+    let marked = kind.marked_path(&v);
+    let mut fields = vec![Field::text("name", "Name").required().value(s(&v, "name"))];
+    // Pulp refuses to change a base path that the marker label keeps.
+    fields.extend(marked.is_none().then(|| Field::text("base_path", "Base path").required().value(s(&v, "base_path"))));
     match kind {
         DistKind::Container => fields.extend(binding_fields(&v, item.is_some())),
         DistKind::PullThrough => fields.extend(pull_through_fields(&v, item.is_none())),
@@ -769,7 +771,25 @@ fn dist_form(kind: DistKind, caps: Option<&Capabilities>, item: Option<&Value>) 
     let kept = |k: &str| matches!(k, "mode" | "repository" | "number" | "labels") || caps.is_none_or(|c| c.has_field(kind.schema(), k));
     fields.retain(|f| kept(&f.key));
     let title = if item.is_some() { format!("Edit distribution {}", s(&v, "name")) } else { format!("New {} distribution", kind.label()) };
-    Form::new(title, fields)
+    let form = Form::new(title, fields);
+    match marked {
+        Some(p) => {
+            form.note(format!("Base path: {p}. Pulp keeps it in the label {} and does not let it change.", container::PULL_THROUGH_LABEL))
+        }
+        None => form,
+    }
+}
+
+/// Refuse the request body `b` when its labels drop or change the marker label of a pull-through distribution whose base
+/// path is `marked`: Pulp takes that PATCH, and then finds no distribution for the pulls.
+fn keep_marker(b: &Value, marked: Option<&str>) -> Result<(), String> {
+    let label = container::PULL_THROUGH_LABEL;
+    match (marked, b.get("pulp_labels")) {
+        (Some(p), Some(l)) if l[label] != p => {
+            Err(format!("keep the label {label}={p}: Pulp finds this distribution by it; without it, pulls through {p} stop"))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The Serve, Repository and Version number fields of a container distribution `v` (`edit`: it exists).
@@ -940,7 +960,7 @@ async fn dist_edit_lines(
     let d: Value = c.get(href, &[]).await?;
     read_guard_names(c, &d, b, &mut guards).await;
     // A pull-through distribution has no registry path.
-    let path = d["registry_path"].as_str().or(d["base_path"].as_str()).unwrap_or_default();
+    let path = d["registry_path"].as_str().or(kind.marked_path(&d)).or(d["base_path"].as_str()).unwrap_or_default();
     let mut lines = vec![format!("Distribution {} ({path})", s(&d, "name"))];
     if kind == DistKind::Container {
         lines.push(format!("  now serves: {}", serves(&d)));
@@ -1591,6 +1611,46 @@ mod tests {
             let Some(Modal::Confirm { lines, .. }) = app.modal.take() else { panic!("no confirm") };
             assert_eq!(lines, want, "{hub}");
         }
+    }
+
+    /// pulp_container 2.30 keeps the base path of a pull-through distribution in the label `pulp_container.pull_through`
+    /// and finds the distribution of a pull by it; it refuses a base path change, but takes labels without the marker.
+    #[tokio::test]
+    async fn a_marked_pull_through_edit_keeps_the_marker_and_has_no_base_path_field() {
+        let server = wiremock::MockServer::start().await;
+        let href = format!("{API}distributions/container/pull-through/1/");
+        let hub = json!({ "pulp_href": href, "name": "hub", "base_path": "6f1c-uuid", "remote": "/r/1/", "distributions": [],
+            "pulp_labels": { "pulp_container.pull_through": "hub" } });
+        answer(&server, "PATCH", &href, 202, json!({ "task": format!("{API}tasks/1/") })).await;
+        let (mut app, mut rx) = connected(&server).await;
+        app.list.kind = dists(DistKind::PullThrough);
+        let keep = "keep the label pulp_container.pull_through=hub: Pulp finds this distribution by it; without it, pulls through hub stop";
+        for (labels, refused) in
+            [("", true), ("pulp_container.pull_through=other", true), ("pulp_container.pull_through=hub,team=ops", false)]
+        {
+            actions::run(&mut app, Act::Edit, hub.clone());
+            let Some(Modal::Form { mut form, mut submit }) = app.modal.take() else { panic!("no form") };
+            assert!(form.fields.iter().all(|f| f.key != "base_path"), "Pulp refuses a base path change");
+            assert!(
+                form.notes.contains(
+                    &"Base path: hub. Pulp keeps it in the label pulp_container.pull_through and does not let it change.".to_string()
+                ),
+                "{:?}",
+                form.notes
+            );
+            set(&mut form, "labels", labels);
+            let r = submit(&mut app, &form);
+            assert_eq!(r.as_ref().err().map(String::as_str), refused.then_some(keep), "{labels}");
+            settle(&mut app, &mut rx).await;
+        }
+        let want = json!({ "pulp_labels": { "pulp_container.pull_through": "hub", "team": "ops" } });
+        assert_eq!(bodies(&server, "PATCH", &href).await, [want], "only the edit that keeps the marker is sent");
+        get(&server, &href, hub.clone()).await;
+        actions::run(&mut app, Act::Edit, hub);
+        fill_and_submit(&mut app, &[("private", "true")]);
+        settle(&mut app, &mut rx).await;
+        let Some(Modal::Confirm { lines, .. }) = app.modal.take() else { panic!("no confirm") };
+        assert_eq!(lines[0], "Distribution hub (hub)", "the base path of the label, not the UUID");
     }
 
     #[tokio::test]

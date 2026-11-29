@@ -303,6 +303,19 @@ async fn distribution_delete_names_exactly_what_pulp_deletes() {
         open_list(&mut app, &mut rx, screen.clone(), &name).await;
         let d = row(&app, "name", &name).unwrap_or_else(|| panic!("no distribution {name}: {:?} {:?}", app.list.items, texts(&app)));
         assert_eq!(d["remote"], remote.as_str());
+        // pulp_container 2.30 keeps the base path in a marker label (`base_path` is then a UUID), 2.27 and older in
+        // `base_path`. The edit form leaves out a marked base path (Pulp refuses to change it) and refuses to drop the label.
+        let marked = DistKind::PullThrough.marked_path(&d).map(String::from);
+        assert_eq!(marked.as_deref().or(d["base_path"].as_str()), Some(format!("{prefix}/pt").as_str()), "{d}");
+        run(&mut app, Act::Edit, d.clone());
+        let Some(Modal::Form { mut form, mut submit }) = app.modal.take() else { panic!("no form: {:?}", texts(&app)) };
+        assert_eq!(form.fields.iter().any(|f| f.key == "base_path"), marked.is_none(), "{d}");
+        if marked.is_some() {
+            form.fields.iter_mut().find(|f| f.key == "labels").unwrap().value = String::new();
+            assert!(submit(&mut app, &form).unwrap_err().starts_with("keep the label pulp_container.pull_through="));
+        } else {
+            eprintln!("no pull-through marker label on this server (pulp_container 2.27 and older): the base path is editable");
+        }
         let lines = delete_row(&mut app, &mut rx, d).await;
         assert_eq!(lines, [format!("Delete pull-through distribution {name}.")], "no pull yet: nothing else goes");
         open_list(&mut app, &mut rx, screen, &name).await;

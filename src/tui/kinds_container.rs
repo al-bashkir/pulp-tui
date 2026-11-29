@@ -117,7 +117,7 @@ impl ContainerScreen {
             // `created`: the distributions that the pull-through distribution made on the first pulls.
             C::Distributions(DistKind::PullThrough) => vec![
                 name(),
-                col("base_path", 26, |v| s(v, "base_path")),
+                col("base_path", 26, |v| DistKind::PullThrough.marked_path(v).map_or_else(|| s(v, "base_path"), String::from)),
                 col("remote", 13, |v| short(&s(v, "remote"))),
                 col("created", 7, |v| v["distributions"].as_array().map(|a| a.len().to_string()).unwrap_or_default()),
             ],
@@ -327,6 +327,9 @@ mod tests {
             cells(C::Distributions(DistKind::PullThrough), pull),
             [("name", "hub".into()), ("base_path", "hub".into()), ("remote", "0190eeee-1".into()), ("created", "2".into())]
         );
+        // pulp_container 2.30 keeps the base path in a label and sets `base_path` to a UUID.
+        let marked = json!({ "base_path": "6f1c-uuid", "pulp_labels": { "pulp_container.pull_through": "hub" } });
+        assert_eq!(cells(C::Distributions(DistKind::PullThrough), marked)[1], ("base_path", "hub".into()));
         let remote = json!({ "name": "fedora", "upstream_name": "fedora/fedora", "policy": "on_demand",
             "url": "https://u:p@registry.example/", "includes": ["latest", "4*"] });
         assert_eq!(
