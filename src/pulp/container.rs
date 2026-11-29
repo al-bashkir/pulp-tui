@@ -335,6 +335,18 @@ impl CopyFrom {
         }
         body
     }
+
+    /// The source as Pulp takes it: `source_repository` takes container repositories only (`CopySerializer` of
+    /// 2.22.8, 2.27.0 and 2.30.1), so the latest of a push repository goes as its latest version.
+    async fn for_pulp(&self, c: &PulpClient) -> Result<CopyFrom> {
+        match self {
+            CopyFrom::Repository(r) if RepoKind::from_href(r) == Some(RepoKind::Push) => {
+                let repo: Value = c.get(r, &[("fields", "latest_version_href".into())]).await?;
+                Ok(CopyFrom::Version(text(&repo, "latest_version_href")))
+            }
+            from => Ok(from.clone()),
+        }
+    }
 }
 
 /// A request to a sync repository that runs a task.
@@ -382,6 +394,10 @@ async fn post_to(c: &PulpClient, href: &str, (path, body): (&str, Value)) -> Res
 }
 
 pub async fn send_sync(c: &PulpClient, repo: &SyncRepo, a: &SyncAction) -> Result<Mutation> {
+    let mut a = a.clone();
+    if let SyncAction::CopyTags { from, .. } | SyncAction::CopyManifests { from, .. } = &mut a {
+        *from = from.for_pulp(c).await?;
+    }
     post_to(c, repo.href(), a.request()).await
 }
 
@@ -620,12 +636,12 @@ mod tests {
         let units = vec!["/c/1/".to_string(), "/c/2/".to_string()];
         assert_eq!(SyncAction::Add(units.clone()).request(), ("add/", json!({ "content_units": ["/c/1/", "/c/2/"] })));
         assert_eq!(SyncAction::Remove(units).request(), ("remove/", json!({ "content_units": ["/c/1/", "/c/2/"] })));
-        let repo = || CopyFrom::Repository("/pulp/api/v3/repositories/container/container-push/1/".into());
+        let repo = || CopyFrom::Repository("/pulp/api/v3/repositories/container/container/1/".into());
         let version = || CopyFrom::Version("/pulp/api/v3/repositories/container/container/2/versions/4/".into());
         let tags = |names: &[&str], from| SyncAction::CopyTags { names: names.iter().map(|n| n.to_string()).collect(), from };
         assert_eq!(
             tags(&[], repo()).request(),
-            ("copy_tags/", json!({ "source_repository": "/pulp/api/v3/repositories/container/container-push/1/" }))
+            ("copy_tags/", json!({ "source_repository": "/pulp/api/v3/repositories/container/container/1/" }))
         );
         assert_eq!(
             tags(&["1", "latest"], version()).request(),
@@ -641,7 +657,7 @@ mod tests {
         };
         assert_eq!(
             manifests(&[], &[], repo()).request(),
-            ("copy_manifests/", json!({ "source_repository": "/pulp/api/v3/repositories/container/container-push/1/" }))
+            ("copy_manifests/", json!({ "source_repository": "/pulp/api/v3/repositories/container/container/1/" }))
         );
         assert_eq!(
             manifests(&["sha256:ab"], &["application/vnd.oci.image.manifest.v1+json"], version()).request(),

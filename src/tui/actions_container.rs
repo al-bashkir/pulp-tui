@@ -2078,7 +2078,7 @@ mod tests {
     #[tokio::test]
     async fn copy_from_a_version_sends_the_source_version() {
         let server = wiremock::MockServer::start().await;
-        let (dst, src) = (format!("{API}repositories/container/container/1/"), format!("{API}repositories/container/container-push/2/"));
+        let (dst, src) = (format!("{API}repositories/container/container/1/"), format!("{API}repositories/container/container/2/"));
         for path in ["copy_tags/", "copy_manifests/"] {
             answer(&server, "POST", &format!("{dst}{path}"), 202, json!({ "task": format!("{API}tasks/1/") })).await;
         }
@@ -2094,6 +2094,22 @@ mod tests {
         settle(&mut app, &mut rx).await;
         let latest = json!({ "source_repository": src, "digests": [DIGEST] });
         assert_eq!(bodies(&server, "POST", &format!("{dst}copy_manifests/")).await, [latest]);
+    }
+
+    /// Pulp's `source_repository` takes container repositories only, so a copy from the latest of a push repository
+    /// names that version.
+    #[tokio::test]
+    async fn copy_from_the_latest_of_a_push_repository_sends_its_latest_version() {
+        let server = wiremock::MockServer::start().await;
+        let (dst, src) = (format!("{API}repositories/container/container/1/"), format!("{API}repositories/container/container-push/2/"));
+        answer(&server, "POST", &format!("{dst}copy_tags/"), 202, json!({ "task": format!("{API}tasks/1/") })).await;
+        answer(&server, "GET", &src, 200, json!({ "pulp_href": src, "latest_version_href": format!("{src}versions/5/") })).await;
+        let (mut app, mut rx) = copy_form(&server).await;
+        actions::run(&mut app, Act::CopyContent, json!({ "pulp_href": dst, "name": "dst" }));
+        fill_and_submit(&mut app, &[("what", "tags"), ("source", &src), ("names", "1")]);
+        settle(&mut app, &mut rx).await;
+        let version = json!({ "source_repository_version": format!("{src}versions/5/"), "names": ["1"] });
+        assert_eq!(bodies(&server, "POST", &format!("{dst}copy_tags/")).await, [version]);
     }
 
     #[tokio::test]
