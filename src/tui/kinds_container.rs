@@ -135,7 +135,8 @@ impl ContainerScreen {
         use Act::*;
         match self {
             C::Repos(_) => vec![Versions, Content, ObjectRoles, Inspect],
-            C::Remotes(_) | C::Distributions(_) | C::Namespaces => vec![ObjectRoles, Inspect],
+            C::Remotes(_) => vec![Create, Edit, Delete, ObjectRoles, Inspect],
+            C::Distributions(_) | C::Namespaces => vec![ObjectRoles, Inspect],
             C::Content { .. } => vec![Inspect],
         }
     }

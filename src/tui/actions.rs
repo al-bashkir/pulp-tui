@@ -2640,7 +2640,8 @@ pub(super) fn remote_body(f: &Form, edit: bool, schemes: &[&str]) -> Result<(Val
             ("headers", _) => b["headers"] = parse_headers(&val).map_err(|e| format!("{}: {e}", fld.label))?,
             // pulp_file: not nullable, default HEAD.
             ("git_ref", _) if val.is_empty() => b["git_ref"] = "HEAD".into(),
-            ("excluded_package_metadata_fields", _) => {
+            // A comma list: empty on an edit is `[]`, which clears it.
+            ("excluded_package_metadata_fields" | "includes" | "excludes" | "include_tags" | "exclude_tags", _) => {
                 b[fld.key.as_str()] = val.split(',').map(str::trim).filter(|x| !x.is_empty()).collect::<Vec<_>>().into()
             }
             // The server accepts null for all of them (allow_null).
