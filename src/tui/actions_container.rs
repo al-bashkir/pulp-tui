@@ -467,7 +467,7 @@ fn namespace_delete_lines(name: &str, i: &container::NamespaceImpact) -> Vec<Str
 const REGISTRY: &[&str] = &["http", "https"];
 
 /// The form keys of the tag filters: `includes`/`excludes`, or `include_tags`/`exclude_tags` on a server whose
-/// remote schema has no `includes` (pulp_container before 2.28).
+/// remote schema has no `includes` (pulp_container 2.27 and older).
 fn tag_filter_keys(caps: Option<&Capabilities>, schema: &str) -> [&'static str; 2] {
     match caps.is_none_or(|c| c.has_field(schema, "includes")) {
         true => ["includes", "excludes"],

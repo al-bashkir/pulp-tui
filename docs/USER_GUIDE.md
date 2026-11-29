@@ -102,7 +102,8 @@ These rules apply to all screens. The screen sections do not repeat them.
 * **Bulk delete:** on Repositories, Remotes and Distributions, **d** with marked items deletes all
   the marked items. One confirm lists the impact of each item. Type `delete N <what>`, for example
   `delete 3 repositories`. A mark goes away only when the delete task of its item completed. An
-  item whose delete fails, or whose task fails or is canceled, stays marked.
+  item whose delete fails, or whose task fails or is canceled, stays marked. On the container
+  screens, **d** deletes only the item under the cursor, also when items are marked.
 * **Object roles (B):** on repositories, remotes, alternate sources, publications,
   distributions, content guards, groups, server tasks, task schedules, uploads and upstream
   Pulps. The form shows who holds which role on the object, and your permissions on it. Then
@@ -397,7 +398,10 @@ The **Content** screen of a container version has the title `Container tags of <
   one). **X** (push repositories only) removes the image: the manifest, its tags and signatures,
   and the blobs and manifests that nothing else in the version uses. You type the repository name.
 * Tags and manifests of a sync repository: **x** removes the marked units, with what only they
-  use, and **a** adds them to another sync repository.
+  use, and **a** adds them to another sync repository. A removed tag takes its manifest, a
+  removed manifest list its manifests, each with its blobs and signatures. A manifest that a
+  remaining tag or list names stays, also when you marked it: to remove a tagged manifest, remove
+  its tags. When Pulp removes nothing, the notice says so and names this reason.
 
 Each change of the content makes a new version of the **latest** version. On an older version
 the confirm says so: `NOTE: this changes the LATEST version 5 of <repository>, not the version 3
@@ -406,8 +410,8 @@ no distribution serves it), the confirm says so and you type the repository name
 
 ### Remotes
 
-`t` toggles RPM, RPM ULN, File, File Git, Deb, Container, Pull-through. **c** / **e** / **d**
-create / edit / delete, **i** full JSON. The form shows only the fields of the server's schema
+`t` toggles RPM, RPM ULN, File, File Git, Deb, Container, Pull-through (a type that the server
+lacks is skipped). **c** / **e** / **d** create / edit / delete, **i** full JSON. The form shows only the fields of the server's schema
 for the type. Delete lists the repositories that use the remote. Pulp does not delete a remote that an alternate
 content source (ACS) uses, so pulp-tui refuses it (also in a bulk delete) and names the ACS:
 delete them or change their remote first. An ACS takes only RPM, File and Deb remotes, never a
@@ -457,8 +461,8 @@ Container fields (a registry; the URL is `http://` or `https://`, for example
 
 * **Upstream name** (required): the image path upstream, for example `podman/hello`.
 * **Includes**, **Excludes**: tags or digests, comma-separated, globs such as `v1.*`; empty =
-  all. A server before pulp_container 2.28 has no `includes`: the form then shows
-  `include_tags` and `exclude_tags`.
+  all. pulp_container 2.27 and older has no `includes`: the form then shows `include_tags` and
+  `exclude_tags`.
 * **Sigstore**: the URL of a sigstore with the signatures.
 
 Pull-through fields: the common fields, **Includes** and **Excludes**. A pull-through remote
@@ -606,7 +610,7 @@ releases, components, indices and more). `/` searches package names or file path
 
 ### Distributions
 
-`t` toggles RPM/File/Deb/Container/Pull-through. Details show **PINNED** (a publication or a version), **FOLLOWS
+`t` toggles RPM/File/Deb/Container/Pull-through (a type that the server lacks is skipped). Details show **PINNED** (a publication or a version), **FOLLOWS
 LATEST** (a repository) or **CHECKPOINTS** (a checkpoint distribution of a repository). The
 *binding* column shows `pinned`, `latest` or `checkpoint`. **i** full JSON.
 
@@ -649,13 +653,22 @@ LATEST** (a repository) or **CHECKPOINTS** (a checkpoint distribution of a repos
 registry path. The details show the registry path and `Pull: podman pull <registry path>`. The
 form has **Serve**: `repository (latest)`, `one version` (with **Version number**; empty = the
 latest version now) or `none`. Pulp does not serve one version of a push repository: the form
-refuses it before any request. **Private** and **Hidden** are flags. An edit that changes what it
-serves, its base path, its content guard or **Private** shows each value now and after, and you
-type its name.
+refuses it before any request. On edit, **Repository** is empty: empty keeps what it serves. To
+change **Serve** or **Version number**, pick the repository; the form refuses the change without
+it. **Private** and **Hidden** are flags. An edit that changes what it serves, its base path, its
+content guard or **Private** shows each value now and after, and you type its name.
 
 A **Pull-through Distribution** (`t` again) has a remote and the columns name, base path, remote
-and `created`. `created` counts the distributions that Pulp made on the first pulls of clients.
-Pull a new image through its base path and Pulp makes a distribution for it.
+and `in list`. `in list` counts the distributions in its list: the ones that pulls of clients
+made and the ones that a user linked to it. Pull a new image through its base path and Pulp
+makes a distribution for it.
+
+pulp_container 2.30 keeps the base path of a pull-through distribution in the label
+`pulp_container.pull_through` (the `base_path` field is then a UUID) and finds the distribution of
+a pull by that label. pulp-tui shows the label value as the base path. Pulp does not let it
+change: the edit form has no **Base path** field, and it refuses labels that drop or change that
+label (Pulp takes them, and then the pulls through the distribution stop). pulp_container 2.27
+and older keep the base path in `base_path`, and the form edits it.
 
 Delete of a distribution names what Pulp deletes with it:
 
@@ -665,7 +678,8 @@ Delete of a distribution names what Pulp deletes with it:
   distribution serves. The confirm names the repository.
 * A pull-through distribution also deletes the distributions in its list: the ones that pulls
   made and the ones that a user linked to it, in any namespace. Their repositories stay. The
-  confirm counts them.
+  confirm names each of them (one that you cannot see by its id). When the server does not send
+  the list, the delete stops with an error before the confirm.
 
 Type the distribution name to delete.
 
@@ -679,7 +693,8 @@ namespace, and the name is a part of every image path below it.
 Delete of a namespace deletes all its distributions and its pull-through distributions, the
 distributions in other namespaces that are linked to those pull-through distributions, and the
 repositories that go with a distribution (see the rules above). The confirm lists each of these
-with counts, a line with 0 is left out, and you type the namespace name.
+with counts, a line with 0 is left out, and you type the namespace name. A linked distribution
+that you cannot see is in the list too, by its id: Pulp deletes it all the same.
 
 ### Content Guards
 
@@ -1028,7 +1043,8 @@ Pulp exporters:
   server disk.
 
 Filesystem exporters write the plain files of one publication or version (RPM, File and Deb; a
-container repository has no publication, so **E** refuses it):
+container repository has no publication, so the **E** picker does not list it and **E** refuses a
+typed one):
 
 * **c** / **e**: name, directory, method (`write`, `hardlink` or `symlink`).
 * **E**: a repository, a version (empty = latest), and a publication of that version or the
