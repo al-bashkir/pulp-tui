@@ -2489,10 +2489,58 @@ async fn follow_repository(
 // ---- remotes -------------------------------------------------------------------------
 
 /// Help of a remote field whose value the edit form cannot show (write-only, or a file path).
-const WRITE_ONLY: &str = "empty = unchanged, - = clear";
+pub(super) const WRITE_ONLY: &str = "empty = unchanged, - = clear";
 
 /// URL schemes of Pulp's downloaders. Pulp checks a file:// path against its ALLOWED_IMPORT_PATHS.
-const WEB: &[&str] = &["http", "https", "file"];
+pub(super) const WEB: &[&str] = &["http", "https", "file"];
+
+/// Download policies of a remote type: the server's, else the three that every plugin has.
+pub(super) fn remote_policies(caps: Option<&Capabilities>, schema: &str) -> Vec<String> {
+    caps.and_then(|c| c.field_enum(schema, "policy").map(|e| e.to_vec()))
+        .unwrap_or_else(|| vec!["immediate".into(), "on_demand".into(), "streamed".into()])
+}
+
+/// The fields every remote has, name to labels, in form order; `v` is the remote being edited (`Null` on create).
+pub(super) fn remote_fields(v: &Value, url_help: &str, policies: Vec<String>) -> Vec<Field> {
+    let edit = !v.is_null();
+    let write_only = if edit { WRITE_ONLY } else { "" };
+    vec![
+        Field::text("name", "Name").required().value(s(v, "name")),
+        Field::text("url", "URL").required().value(s(v, "url")).help(url_help),
+        Field::new("policy", "Download policy", FieldKind::Choice(policies)).value(if edit { s(v, "policy") } else { "immediate".into() }),
+        Field::new("tls_validation", "Validate TLS", FieldKind::Bool).value(if v["tls_validation"] == false { "false" } else { "true" }),
+        Field::text("ca_cert", "CA cert (PEM file path)").help(write_only),
+        Field::text("client_cert", "Client cert (PEM file path)").help(write_only),
+        Field::text("client_key", "Client key (PEM file path)").help(write_only),
+        Field::text("username", "Username").help(write_only),
+        Field::new("password", "Password", FieldKind::Secret).help(write_only),
+        Field::text("proxy_url", "Proxy URL").value(s(v, "proxy_url")),
+        Field::text("proxy_username", "Proxy username").help(write_only),
+        Field::new("proxy_password", "Proxy password", FieldKind::Secret).help(write_only),
+        Field::new("download_concurrency", "Download concurrency", FieldKind::Number).value(s(v, "download_concurrency")),
+        Field::new("rate_limit", "Rate limit (req/s)", FieldKind::Number).value(s(v, "rate_limit")),
+        Field::text("labels", "Labels (k=v,...)").value(format_labels(&v["pulp_labels"])),
+    ]
+}
+
+/// The tuning fields of a remote: four timeouts, retries and headers (a server may lack some).
+pub(super) fn tuning_fields(v: &Value) -> [Field; 6] {
+    // Floats on the server: shown as stored (3600.0 as `3600`, 2.5 as `2.5`).
+    let secs = |k: &str, label: &str, help: &str| {
+        let f = Field::new(k, label, FieldKind::Decimal).value(v[k].as_f64().map(|x| x.to_string()).unwrap_or_default());
+        f.help(help)
+    };
+    let headers = if v.is_null() { "Name: value; Name: value" } else { "Name: value; ...; empty = unchanged, - = clear" };
+    [
+        secs("total_timeout", "Total timeout (s)", "seconds one download may take (large packages need more); empty = server default"),
+        secs("connect_timeout", "Connect timeout (s)", "seconds; empty = server default"),
+        secs("sock_connect_timeout", "Socket connect timeout (s)", "seconds; empty = server default"),
+        secs("sock_read_timeout", "Socket read timeout (s)", "seconds; empty = server default"),
+        Field::new("max_retries", "Max retries", FieldKind::Number).value(s(v, "max_retries")).help("empty = server default (3)"),
+        // Readable on the server, but it can hold an Authorization token: never shown, as the password.
+        Field::new("headers", "Headers", FieldKind::Secret).help(headers),
+    ]
+}
 
 /// Help and accepted schemes of the URL of a remote (`alt`: the plugin's second remote type).
 fn remote_url(t: RepoType, alt: bool) -> (&'static str, &'static [&'static str]) {
@@ -2511,21 +2559,6 @@ fn remote_url(t: RepoType, alt: bool) -> (&'static str, &'static [&'static str])
 fn remote_extra_fields(t: RepoType, alt: bool, caps: Option<&Capabilities>, v: &Value) -> Vec<Field> {
     let has = |f: &str| caps.is_none_or(|c| c.has_field(super::kinds::remote_type(t, alt).2, f));
     let write_only = if v.is_null() { "" } else { WRITE_ONLY };
-    // Floats on the server: shown as stored (3600.0 as `3600`, 2.5 as `2.5`).
-    let secs = |k: &str, label: &str, help: &str| {
-        let f = Field::new(k, label, FieldKind::Decimal).value(v[k].as_f64().map(|x| x.to_string()).unwrap_or_default());
-        f.help(help)
-    };
-    let headers = if v.is_null() { "Name: value; Name: value" } else { "Name: value; ...; empty = unchanged, - = clear" };
-    let common = [
-        secs("total_timeout", "Total timeout (s)", "seconds one download may take (large packages need more); empty = server default"),
-        secs("connect_timeout", "Connect timeout (s)", "seconds; empty = server default"),
-        secs("sock_connect_timeout", "Socket connect timeout (s)", "seconds; empty = server default"),
-        secs("sock_read_timeout", "Socket read timeout (s)", "seconds; empty = server default"),
-        Field::new("max_retries", "Max retries", FieldKind::Number).value(s(v, "max_retries")).help("empty = server default (3)"),
-        // Readable on the server, but it can hold an Authorization token: never shown, as the password.
-        Field::new("headers", "Headers", FieldKind::Secret).help(headers),
-    ];
     let mut fields: Vec<Field> = match (t, alt) {
         (RepoType::Rpm, true) => {
             let f = Field::text("uln_server_base_url", "ULN server base URL").value(s(v, "uln_server_base_url"));
@@ -2564,7 +2597,7 @@ fn remote_extra_fields(t: RepoType, alt: bool, caps: Option<&Capabilities>, v: &
             all.into_iter().filter(|f| has(&f.key)).collect()
         }
     };
-    fields.extend(common.into_iter().filter(|f| has(&f.key)));
+    fields.extend(tuning_fields(v).into_iter().filter(|f| has(&f.key)));
     fields
 }
 
@@ -2586,7 +2619,7 @@ fn parse_headers(v: &str) -> Result<Value, String> {
 }
 
 /// JSON body from a remote form whose URL takes `schemes`, and the (field, file path) pairs whose file content goes into it.
-fn remote_body(f: &Form, edit: bool, schemes: &[&str]) -> Result<(Value, Vec<(String, String)>), String> {
+pub(super) fn remote_body(f: &Form, edit: bool, schemes: &[&str]) -> Result<(Value, Vec<(String, String)>), String> {
     let mut b = json!({});
     let mut files = vec![];
     for fld in &f.fields {
@@ -2642,6 +2675,25 @@ pub(super) fn url_with_scheme(u: &str, schemes: &[&str]) -> Result<url::Url, Str
     Ok(url)
 }
 
+/// Validates a remote form and sends it: PATCH `href` on edit, POST to `collection` on create.
+pub(super) fn save_remote(
+    app: &mut App,
+    f: &Form,
+    edit: bool,
+    href: String,
+    collection: &'static str,
+    schemes: &'static [&'static str],
+) -> Result<(), String> {
+    let (mut b, files) = remote_body(f, edit, schemes)?;
+    submit(app, format!("{} remote {}", if edit { "update" } else { "create" }, f.get("name")), move |c| async move {
+        for (k, path) in files {
+            b[k.as_str()] = tokio::fs::read_to_string(&path).await.with_context(|| format!("read {path}"))?.into();
+        }
+        Ok(if edit { c.patch(&href, &b).await? } else { c.post(&c.api(collection), &b).await? })
+    });
+    Ok(())
+}
+
 /// Actions of `Kind::Remotes(t, alt)`.
 fn remote_action(app: &mut App, t: RepoType, alt: bool, act: Act, item: Value) {
     let href = s(&item, "pulp_href");
@@ -2653,36 +2705,7 @@ fn remote_action(app: &mut App, t: RepoType, alt: bool, act: Act, item: Value) {
             let edit = act == Act::Edit;
             let v = if edit { item.clone() } else { Value::Null };
             let caps = caps(app);
-            let write_only = if edit { WRITE_ONLY } else { "" };
-            let policies = caps
-                .as_ref()
-                .and_then(|c| c.field_enum(schema, "policy").map(|e| e.to_vec()))
-                .unwrap_or_else(|| vec!["immediate".into(), "on_demand".into(), "streamed".into()]);
-            let mut fields = vec![
-                Field::text("name", "Name").required().value(s(&v, "name")),
-                Field::text("url", "URL").required().value(s(&v, "url")).help(url_help),
-                Field::new("policy", "Download policy", FieldKind::Choice(policies)).value(if edit {
-                    s(&v, "policy")
-                } else {
-                    "immediate".into()
-                }),
-                Field::new("tls_validation", "Validate TLS", FieldKind::Bool).value(if v["tls_validation"] == false {
-                    "false"
-                } else {
-                    "true"
-                }),
-                Field::text("ca_cert", "CA cert (PEM file path)").help(write_only),
-                Field::text("client_cert", "Client cert (PEM file path)").help(write_only),
-                Field::text("client_key", "Client key (PEM file path)").help(write_only),
-                Field::text("username", "Username").help(write_only),
-                Field::new("password", "Password", FieldKind::Secret).help(write_only),
-                Field::text("proxy_url", "Proxy URL").value(s(&v, "proxy_url")),
-                Field::text("proxy_username", "Proxy username").help(write_only),
-                Field::new("proxy_password", "Proxy password", FieldKind::Secret).help(write_only),
-                Field::new("download_concurrency", "Download concurrency", FieldKind::Number).value(s(&v, "download_concurrency")),
-                Field::new("rate_limit", "Rate limit (req/s)", FieldKind::Number).value(s(&v, "rate_limit")),
-                Field::text("labels", "Labels (k=v,...)").value(format_labels(&v["pulp_labels"])),
-            ];
+            let mut fields = remote_fields(&v, url_help, remote_policies(caps.as_deref(), schema));
             fields.extend(remote_extra_fields(t, alt, caps.as_deref(), &v));
             // Only the fields of the type's schema (pulp_file Git has no policy); `labels` is `pulp_labels`.
             fields.retain(|f| f.key == "labels" || caps.as_deref().is_none_or(|c| c.has_field(schema, &f.key)));
@@ -2691,17 +2714,7 @@ fn remote_action(app: &mut App, t: RepoType, alt: bool, act: Act, item: Value) {
                 fields.iter_mut().filter(|f| matches!(f.key.as_str(), "username" | "password")).for_each(|f| f.required = true);
             }
             let form = Form::new(if edit { format!("Edit remote {name}") } else { format!("New {label} remote") }, fields);
-            app.form(form, move |app, f| {
-                let (mut b, files) = remote_body(f, edit, schemes)?;
-                let href = href.clone();
-                submit(app, format!("{} remote {}", if edit { "update" } else { "create" }, f.get("name")), move |c| async move {
-                    for (k, path) in files {
-                        b[k.as_str()] = tokio::fs::read_to_string(&path).await.with_context(|| format!("read {path}"))?.into();
-                    }
-                    Ok(if edit { c.patch(&href, &b).await? } else { c.post(&c.api(path), &b).await? })
-                });
-                Ok(())
-            });
+            app.form(form, move |app, f| save_remote(app, f, edit, href.clone(), path, schemes));
         }
         Act::Delete => app.job(format!("impact of deleting remote {name}"), move |ctx| async move {
             let (lines, acs) = remote_delete_impact(&ctx, t, alt, &href, &name).await?;
@@ -4866,6 +4879,44 @@ pub(super) mod tests {
             assert!(app.modal.is_none(), "{k}: no dialog");
         }
         assert_eq!(bodies(&server, "PATCH", &r).await, [json!({ "retain_repo_versions": 5 }), json!({ "pulp_labels": { "a": "b" } })]);
+    }
+
+    #[test]
+    fn remote_fields_are_the_common_fields_in_form_order() {
+        let keys = |f: &[Field]| f.iter().map(|x| x.key.clone()).collect::<Vec<_>>();
+        assert_eq!(
+            keys(&remote_fields(&Value::Null, "u", vec!["immediate".into()])),
+            [
+                "name",
+                "url",
+                "policy",
+                "tls_validation",
+                "ca_cert",
+                "client_cert",
+                "client_key",
+                "username",
+                "password",
+                "proxy_url",
+                "proxy_username",
+                "proxy_password",
+                "download_concurrency",
+                "rate_limit",
+                "labels"
+            ]
+        );
+        let edit = remote_fields(
+            &json!({ "name": "r", "url": "https://h/", "policy": "on_demand", "tls_validation": false, "username": "u" }),
+            "u",
+            vec![],
+        );
+        assert_eq!(
+            ["policy", "tls_validation", "username"].map(|k| edit.iter().find(|f| f.key == k).unwrap().value.clone()),
+            ["on_demand", "false", ""]
+        );
+        assert_eq!(
+            keys(&tuning_fields(&Value::Null)),
+            ["total_timeout", "connect_timeout", "sock_connect_timeout", "sock_read_timeout", "max_retries", "headers"]
+        );
     }
 
     #[test]
