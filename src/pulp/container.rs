@@ -301,11 +301,40 @@ impl PushRepo {
     }
 }
 
+/// Where a copy takes its content from (hrefs): the latest version of a repository, or one version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CopyFrom {
+    Repository(String),
+    Version(String),
+}
+
+impl CopyFrom {
+    /// The body of a copy request: the source, then each list that is not empty.
+    fn body(&self, lists: &[(&str, &[String])]) -> Value {
+        let mut body = match self {
+            CopyFrom::Repository(r) => json!({ "source_repository": r }),
+            CopyFrom::Version(v) => json!({ "source_repository_version": v }),
+        };
+        for (key, list) in lists.iter().filter(|(_, l)| !l.is_empty()) {
+            body[key] = (*list).into();
+        }
+        body
+    }
+}
+
 /// A request to a sync repository that runs a task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncAction {
     /// `remote`: its href, None = the default remote of the repository. `signed_only`: None = the server default.
     Sync { remote: Option<String>, mirror: bool, signed_only: Option<bool> },
+    /// Add the units (hrefs) in a new version, each with the content that it needs.
+    Add(Vec<String>),
+    /// Remove the units (hrefs) in a new version, with the content that only they use.
+    Remove(Vec<String>),
+    /// Copy the tags `names` (empty = all) of the source, with their manifests.
+    CopyTags { names: Vec<String>, from: CopyFrom },
+    /// Copy the manifests of the source with these `digests` and `media_types` (empty = all).
+    CopyManifests { digests: Vec<String>, media_types: Vec<String>, from: CopyFrom },
 }
 
 impl SyncAction {
@@ -321,6 +350,12 @@ impl SyncAction {
                     body["signed_only"] = (*s).into();
                 }
                 ("sync/", body)
+            }
+            SyncAction::Add(units) => ("add/", json!({ "content_units": units })),
+            SyncAction::Remove(units) => ("remove/", json!({ "content_units": units })),
+            SyncAction::CopyTags { names, from } => ("copy_tags/", from.body(&[("names", names)])),
+            SyncAction::CopyManifests { digests, media_types, from } => {
+                ("copy_manifests/", from.body(&[("digests", digests), ("media_types", media_types)]))
             }
         }
     }
@@ -535,5 +570,46 @@ mod tests {
             ("sync/", json!({ "remote": "/r/", "mirror": true, "signed_only": true }))
         );
         assert_eq!(sync(None, false, None).request(), ("sync/", json!({ "mirror": false })));
+    }
+
+    #[test]
+    fn add_remove_and_copy_requests() {
+        let units = vec!["/c/1/".to_string(), "/c/2/".to_string()];
+        assert_eq!(SyncAction::Add(units.clone()).request(), ("add/", json!({ "content_units": ["/c/1/", "/c/2/"] })));
+        assert_eq!(SyncAction::Remove(units).request(), ("remove/", json!({ "content_units": ["/c/1/", "/c/2/"] })));
+        let repo = || CopyFrom::Repository("/pulp/api/v3/repositories/container/container-push/1/".into());
+        let version = || CopyFrom::Version("/pulp/api/v3/repositories/container/container/2/versions/4/".into());
+        let tags = |names: &[&str], from| SyncAction::CopyTags { names: names.iter().map(|n| n.to_string()).collect(), from };
+        assert_eq!(
+            tags(&[], repo()).request(),
+            ("copy_tags/", json!({ "source_repository": "/pulp/api/v3/repositories/container/container-push/1/" }))
+        );
+        assert_eq!(
+            tags(&["1", "latest"], version()).request(),
+            (
+                "copy_tags/",
+                json!({ "source_repository_version": "/pulp/api/v3/repositories/container/container/2/versions/4/", "names": ["1", "latest"] })
+            )
+        );
+        let manifests = |digests: &[&str], types: &[&str], from| SyncAction::CopyManifests {
+            digests: digests.iter().map(|n| n.to_string()).collect(),
+            media_types: types.iter().map(|n| n.to_string()).collect(),
+            from,
+        };
+        assert_eq!(
+            manifests(&[], &[], repo()).request(),
+            ("copy_manifests/", json!({ "source_repository": "/pulp/api/v3/repositories/container/container-push/1/" }))
+        );
+        assert_eq!(
+            manifests(&["sha256:ab"], &["application/vnd.oci.image.manifest.v1+json"], version()).request(),
+            (
+                "copy_manifests/",
+                json!({
+                    "source_repository_version": "/pulp/api/v3/repositories/container/container/2/versions/4/",
+                    "digests": ["sha256:ab"],
+                    "media_types": ["application/vnd.oci.image.manifest.v1+json"]
+                })
+            )
+        );
     }
 }

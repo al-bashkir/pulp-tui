@@ -142,19 +142,27 @@ impl ContainerScreen {
     pub fn actions(&self) -> Vec<Act> {
         use Act::*;
         match self {
-            C::Repos(RepoKind::Sync) => vec![Versions, Content, Sync, SyncHistory, Create, Edit, Delete, ObjectRoles, Inspect],
+            C::Repos(RepoKind::Sync) => vec![Versions, Content, Sync, SyncHistory, CopyContent, Create, Edit, Delete, ObjectRoles, Inspect],
             // Pulp makes a push repository on the first push and removes it with its distribution.
             C::Repos(RepoKind::Push) => vec![Versions, Content, Edit, ObjectRoles, Inspect],
             C::Remotes(_) | C::Distributions(_) => vec![Create, Edit, Delete, ObjectRoles, Inspect],
             // Pulp has no PATCH for a namespace.
             C::Namespaces => vec![Create, Delete, ObjectRoles, Inspect],
-            C::Content { kind: ContentKind::Tag, .. } => vec![Inspect, Untag, Labels],
-            // Remove image: only a push repository has `remove_image/`.
-            C::Content { version, kind: ContentKind::Manifest } if RepoKind::from_href(version) == Some(RepoKind::Push) => {
-                vec![Inspect, Tag, RemoveImage, Labels]
+            C::Content { version, kind } => {
+                let kind_of_repo = RepoKind::from_href(version);
+                let mut acts = match kind {
+                    ContentKind::Tag => vec![Inspect, Untag, Labels],
+                    // Remove image: only a push repository has `remove_image/`.
+                    ContentKind::Manifest if kind_of_repo == Some(RepoKind::Push) => vec![Inspect, Tag, RemoveImage, Labels],
+                    ContentKind::Manifest => vec![Inspect, Tag, Labels],
+                    ContentKind::Blob | ContentKind::Signature => vec![Inspect, Labels],
+                };
+                // Only a sync repository has `add/` and `remove/`; blobs and signatures go with their manifests.
+                if kind_of_repo == Some(RepoKind::Sync) && matches!(kind, ContentKind::Tag | ContentKind::Manifest) {
+                    acts.extend([RemoveContent, AddToRepo]);
+                }
+                acts
             }
-            C::Content { kind: ContentKind::Manifest, .. } => vec![Inspect, Tag, Labels],
-            C::Content { .. } => vec![Inspect, Labels],
         }
     }
 }

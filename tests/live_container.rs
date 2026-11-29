@@ -587,3 +587,74 @@ async fn content_actions_through_the_tui() {
     let ns = row(&app, "name", &prefix).unwrap_or_else(|| panic!("no namespace {prefix}: {:?}", app.list.items));
     cleanup(&c, &[ns["pulp_href"].as_str().unwrap()]).await;
 }
+
+/// The manifests of the latest version of repository `repo`.
+async fn manifest_count(c: &PulpClient, repo: &str) -> u64 {
+    let q = [("repository_version", latest(c, repo).await)];
+    c.list::<Value>(&c.api(ContentKind::Manifest.content_type().path), &q).await.unwrap().count
+}
+
+/// Copy tags into an empty container repository, remove the tag there and add the manifest from the Content screen of
+/// the source, all through the TUI. The Add needs a sync source (older servers make a push repository on push, which
+/// has no `add/`).
+#[tokio::test]
+async fn copy_remove_and_add_through_the_tui() {
+    if !live_enabled() {
+        return;
+    }
+    let c = client();
+    let (mut app, mut rx) = app().await;
+    let caps = app.conn.as_ref().unwrap().caps.clone();
+    let ops = ["copy_tags/", "remove/", "add/"];
+    if !caps.supports(Feature::Container) || ops.iter().any(|o| !caps.has_operation(&RepoKind::Sync.endpoint(o), "post")) {
+        eprintln!("skipping: the server has no container copy_tags/, remove/ and add/");
+        return;
+    }
+    let prefix = unique("it-ctr-cp");
+    let path = format!("{prefix}/src");
+    push(PULP1, 1, &path, "1");
+    let src = pushed(&c, &path).await["repository"].as_str().unwrap().to_string();
+    let name = format!("{prefix}-dst");
+    let dst = create(&c, RepoKind::Sync.collection(), serde_json::json!({ "name": name }), "/repositories/container/container/").await;
+
+    // Copy the tags of the source: the tag comes with its manifest.
+    open_list(&mut app, &mut rx, Kind::Container(ContainerScreen::Repos(RepoKind::Sync)), &name).await;
+    let r = row(&app, "name", &name).unwrap_or_else(|| panic!("no repository {name}: {:?}", app.list.items));
+    run(&mut app, Act::CopyContent, r);
+    fill(&mut app, &[("what", "tags"), ("source", &src)]);
+    settle_tasks(&mut app, &mut rx).await;
+    assert_eq!(tag_names(&c, &dst).await, ["1"]);
+    assert_eq!(manifest_count(&c, &dst).await, 1, "the tag brings its manifest");
+
+    // Remove the tag from the destination.
+    let content = async |app: &mut App, rx: &mut UnboundedReceiver<Msg>, repo: &str, kind| {
+        let version = latest(&c, repo).await;
+        open_list(app, rx, Kind::Container(ContainerScreen::Content { version, kind }), "").await;
+    };
+    content(&mut app, &mut rx, &dst, ContentKind::Tag).await;
+    let tag = row(&app, "name", "1").unwrap_or_else(|| panic!("no tag 1: {:?}", app.list.items));
+    run(&mut app, Act::RemoveContent, tag);
+    settle(&mut app, &mut rx).await;
+    let (lines, typed) = yes(&mut app);
+    assert_eq!(typed, None, "{lines:?}");
+    assert_eq!(lines[0], format!("Remove 1 unit(s) from {name} in a new version."), "{lines:?}");
+    settle_tasks(&mut app, &mut rx).await;
+    assert_eq!(tag_names(&c, &dst).await, Vec::<String>::new());
+    assert_eq!(manifest_count(&c, &dst).await, 0, "the tag took the manifest that nothing else uses");
+
+    // Add the manifest from the Content screen of the source.
+    if RepoKind::from_href(&src) == Some(RepoKind::Sync) {
+        content(&mut app, &mut rx, &src, ContentKind::Manifest).await;
+        let manifest = app.list.items.first().cloned().unwrap_or_else(|| panic!("no manifest: {:?}", texts(&app)));
+        run(&mut app, Act::AddToRepo, manifest);
+        fill(&mut app, &[("target", &dst)]);
+        settle_tasks(&mut app, &mut rx).await;
+        assert_eq!(manifest_count(&c, &dst).await, 1);
+    } else {
+        eprintln!("skipping the add: podman push made a push repository, which has no add/ ({src})");
+    }
+
+    open_list(&mut app, &mut rx, Kind::Container(ContainerScreen::Namespaces), &prefix).await;
+    let ns = row(&app, "name", &prefix).unwrap_or_else(|| panic!("no namespace {prefix}: {:?}", app.list.items));
+    cleanup(&c, &[ns["pulp_href"].as_str().unwrap(), &dst]).await;
+}

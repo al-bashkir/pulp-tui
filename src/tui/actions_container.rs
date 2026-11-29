@@ -27,6 +27,7 @@ pub fn run(app: &mut App, screen: ContainerScreen, act: Act, item: Value) {
         },
         (ContainerScreen::Repos(RepoKind::Sync), Act::Sync) => repo_sync(app, item),
         (ContainerScreen::Repos(_), Act::SyncHistory) => sync_history(app, s(&item, "pulp_href"), s(&item, "name")),
+        (ContainerScreen::Repos(RepoKind::Sync), Act::CopyContent) => copy_content(app, item),
         (ContainerScreen::Repos(kind), act) => repo_action(app, kind, act, item),
         (ContainerScreen::Remotes(kind), act) => remote_action(app, kind, act, item),
         (ContainerScreen::Distributions(kind), act) => dist_action(app, kind, act, item),
@@ -42,8 +43,24 @@ fn content_action(app: &mut App, version: String, kind: ContentKind, act: Act, i
         Act::Untag => untag(app, version, s(&item, "name")),
         Act::RemoveImage => remove_image(app, version, s(&item, "digest")),
         Act::Labels => labels_form(app, kind, s(&item, "pulp_href")),
+        Act::RemoveContent => remove_content(app, version, marked_or_current(app, &item)),
+        Act::AddToRepo => add_to_repo(app, marked_or_current(app, &item)),
         _ => {}
     }
+}
+
+/// The marked units of the screen, else the unit under the cursor.
+fn marked_or_current(app: &App, item: &Value) -> Vec<String> {
+    match app.list.marked.is_empty() {
+        true => vec![s(item, "pulp_href")],
+        false => app.list.marked.iter().cloned().collect(),
+    }
+}
+
+/// The "not supported by this server" message when the server has no POST on `path` of the sync repository.
+fn missing_operation(app: &App, what: &str, path: &str) -> Option<String> {
+    let endpoint = RepoKind::Sync.endpoint(path);
+    caps(app).filter(|c| !c.has_operation(&endpoint, "post")).map(|_| format!("not supported by this server: {what} ({endpoint})"))
 }
 
 /// Run `go` with the repository of `version` after a confirm: `head(name)` first, then a NOTE when `version` is not
@@ -140,6 +157,125 @@ fn remove_image(app: &mut App, version: String, digest: String) {
         let a = container::PushAction::RemoveImage { digest };
         new_version(app, version, label, what, move |c| async move { Ok(container::send_push(&c, &push, &a).await?) })
     });
+}
+
+/// Remove `units` from the latest version of the repository of `version`: Pulp removes them with what only they use.
+fn remove_content(app: &mut App, version: String, units: Vec<String>) {
+    if let Some(e) = missing_operation(app, "container remove", "remove/") {
+        return app.error(e);
+    }
+    let n = units.len();
+    let head = move |repo: &str| {
+        vec![
+            format!("Remove {n} unit(s) from {repo} in a new version."),
+            "Pulp also removes what only they use: the tags of a removed manifest, and the manifests and blobs that nothing else in the version uses.".into(),
+        ]
+    };
+    confirm_on_latest(app, version.clone(), "Remove content".into(), head, false, move |app, repo| {
+        let container::Repo::Sync(repo) = repo else { return app.error("a push repository has no remove/: remove an image instead") };
+        let a = container::SyncAction::Remove(units);
+        new_version(app, version, format!("remove {n} unit(s)"), format!("removed {n} unit(s)"), move |c| async move {
+            Ok(container::send_sync(&c, &repo, &a).await?)
+        })
+    });
+}
+
+/// The Add form: `units` go to a sync repository, each with the content that it needs.
+fn add_to_repo(app: &mut App, units: Vec<String>) {
+    if let Some(e) = missing_operation(app, "container add", "add/") {
+        return app.error(e);
+    }
+    let target = Field::pick("target", "Target repository", Source::Container(ContainerPick::Repos)).required();
+    let form = Form::new(format!("Add {} unit(s) to another container repository", units.len()), vec![target]);
+    app.form(form, move |app, f| {
+        let repo = match container::Repo::parse(f.get("target")) {
+            Some(container::Repo::Sync(r)) => r,
+            Some(container::Repo::Push(_)) => return Err("a push repository has no add/: pick a container repository".into()),
+            None => return Err("pick a container repository".into()),
+        };
+        add_run(app, repo, units.clone());
+        Ok(())
+    });
+}
+
+fn add_run(app: &mut App, repo: container::SyncRepo, units: Vec<String>) {
+    let (kind, n) = (app.list.kind.clone(), units.len());
+    let label = format!("add {n} unit(s) to {}", short(repo.href()));
+    app.job(label.clone(), move |ctx| async move {
+        let name = s(&ctx.client.get::<Value>(repo.href(), &[("fields", "name".into())]).await?, "name");
+        let m = container::send_sync(&ctx.client, &repo, &container::SyncAction::Add(units)).await?;
+        ap(move |app| {
+            follow(app, m, label, move |app, t| {
+                // Only after success: on a failure the operator keeps the marks.
+                if app.list.kind == kind {
+                    app.list.marked.clear();
+                }
+                let made = t
+                    .created_matching("/versions/")
+                    .map_or("no new version (it has them already)".into(), |v| format!("version {}", version_number(&v)));
+                app.ok(format!("added {n} unit(s) to {name}: {made}"));
+            })
+        })
+    });
+}
+
+/// The Copy form of sync repository `item`: tags or manifests of another repository, or of one of its versions.
+fn copy_content(app: &mut App, item: Value) {
+    let (href, name) = (s(&item, "pulp_href"), s(&item, "name"));
+    let Some(container::Repo::Sync(repo)) = container::Repo::parse(&href) else { return };
+    let caps = caps(app);
+    let types = caps.as_deref().and_then(|c| c.field_enum("ManifestCopy", "media_types")).map(<[String]>::to_vec);
+    let list = "comma-separated; empty = all";
+    let mut fields = vec![
+        Field::new("what", "Copy", FieldKind::Choice(vec!["tags".into(), "manifests".into()])),
+        Field::pick("source", "Source repository", Source::Container(ContainerPick::Repos)).required(),
+        Field::text("number", "Source version").help("empty = the source's latest version"),
+        Field::text("names", "Tag names").help("tags, comma-separated; empty = all"),
+        Field::text("digests", "Manifest digests").help(list),
+    ];
+    if caps.as_deref().is_none_or(|c| c.has_field("ManifestCopy", "media_types")) {
+        let help = types.iter().fold(list.to_string(), |h, t| format!("{h}; Pulp takes: {}", t.join(", ")));
+        fields.push(Field::text("media_types", "Media types").help(&help));
+    }
+    let form = Form::new(format!("Copy content into {name}"), fields)
+        .note("Creates a new version of the target; the tags (or manifests) come with what they need.");
+    app.form(form, move |app, f| {
+        let action = copy_action(f, types.as_deref())?;
+        let (path, _) = action.request();
+        if let Some(e) = missing_operation(app, "container copy", path) {
+            return Err(e);
+        }
+        let (label, repo) = (format!("copy {} into {name}", f.get("what")), repo.clone());
+        submit(app, label, move |c| async move { Ok(container::send_sync(&c, &repo, &action).await?) });
+        Ok(())
+    });
+}
+
+/// The copy that the Copy form asks for. `types`: the media types that Pulp takes (None: not known, any goes).
+fn copy_action(f: &Form, types: Option<&[String]>) -> Result<container::SyncAction, String> {
+    let source = f.get("source");
+    let from = match f.opt("number") {
+        None => container::CopyFrom::Repository(source.into()),
+        Some(n) => match n.parse::<u64>() {
+            Ok(n) => container::CopyFrom::Version(format!("{source}versions/{n}/")),
+            Err(_) => return Err("Source version: a version number, e.g. 3".into()),
+        },
+    };
+    let list = |key| f.get(key).split(',').map(str::trim).filter(|x| !x.is_empty()).map(String::from).collect::<Vec<_>>();
+    let (names, digests, media_types) = (list("names"), list("digests"), list("media_types"));
+    if f.get("what") == "tags" {
+        return match digests.is_empty() && media_types.is_empty() {
+            true => Ok(container::SyncAction::CopyTags { names, from }),
+            false => Err("digests and media types are for manifests: leave them empty to copy tags".into()),
+        };
+    }
+    if !names.is_empty() {
+        return Err("tag names are for tags: leave them empty to copy manifests".into());
+    }
+    if let Some((t, known)) = types.and_then(|k| media_types.iter().find(|t| !k.contains(t)).map(|t| (t, k))) {
+        return Err(format!("unknown media type {t}: Pulp takes {}", known.join(", ")));
+    }
+    Ok(container::SyncAction::CopyManifests { digests, media_types, from })
 }
 
 /// The Labels form of the unit `href`: set a label (key and value) or unset it (key).
@@ -379,9 +515,8 @@ fn sync_form(caps: Option<&Capabilities>, name: &str) -> Form {
 fn repo_sync(app: &mut App, item: Value) {
     let (href, name) = (s(&item, "pulp_href"), s(&item, "name"));
     let Some(container::Repo::Sync(repo)) = container::Repo::parse(&href) else { return };
-    let endpoint = RepoKind::Sync.endpoint("sync/");
-    if caps(app).is_some_and(|c| !c.has_operation(&endpoint, "post")) {
-        return app.error(format!("not supported by this server: container sync ({endpoint})"));
+    if let Some(e) = missing_operation(app, "container sync", "sync/") {
+        return app.error(e);
     }
     let has_default = item["remote"].is_string();
     app.form(sync_form(caps(app).as_deref(), &name), move |app, f| {
@@ -761,7 +896,7 @@ mod tests {
 
     use crate::pulp::Capabilities;
     use crate::pulp::container::{RemoteKind, RepoKind};
-    use crate::tui::actions::tests::{answer, bodies, fill_and_submit, get, page, settle};
+    use crate::tui::actions::tests::{answer, bodies, fill_and_submit, get, page, set, settle};
     use crate::tui::app::Modal;
 
     fn remotes(k: RemoteKind) -> Kind {
@@ -924,7 +1059,18 @@ mod tests {
         assert_eq!(acts(RepoKind::Push), [Act::Versions, Act::Content, Act::Edit, Act::ObjectRoles, Act::Inspect]);
         assert_eq!(
             acts(RepoKind::Sync),
-            [Act::Versions, Act::Content, Act::Sync, Act::SyncHistory, Act::Create, Act::Edit, Act::Delete, Act::ObjectRoles, Act::Inspect]
+            [
+                Act::Versions,
+                Act::Content,
+                Act::Sync,
+                Act::SyncHistory,
+                Act::CopyContent,
+                Act::Create,
+                Act::Edit,
+                Act::Delete,
+                Act::ObjectRoles,
+                Act::Inspect
+            ]
         );
     }
 
@@ -1605,7 +1751,8 @@ mod tests {
         let on = |repo: &str, kind| ContainerScreen::Content { version: format!("{repo}versions/1/"), kind }.actions();
         let (push, sync) = ("/pulp/api/v3/repositories/container/container-push/1/", "/pulp/api/v3/repositories/container/container/1/");
         assert_eq!(on(push, ContentKind::Manifest), [Act::Inspect, Act::Tag, Act::RemoveImage, Act::Labels]);
-        assert_eq!(on(sync, ContentKind::Manifest), [Act::Inspect, Act::Tag, Act::Labels]);
+        assert_eq!(on(sync, ContentKind::Manifest), [Act::Inspect, Act::Tag, Act::Labels, Act::RemoveContent, Act::AddToRepo]);
+        assert_eq!(on(sync, ContentKind::Tag), [Act::Inspect, Act::Untag, Act::Labels, Act::RemoveContent, Act::AddToRepo]);
         assert_eq!(on(push, ContentKind::Tag), [Act::Inspect, Act::Untag, Act::Labels]);
         for kind in [ContentKind::Blob, ContentKind::Signature] {
             assert_eq!(on(push, kind), [Act::Inspect, Act::Labels]);
@@ -1661,5 +1808,107 @@ mod tests {
         assert!(app.modal.is_none());
         let last = app.notices.back().map(|n| n.text.clone());
         assert_eq!(last.as_deref(), Some("not supported by this server: labels on container tags ({container_tag_href}set_label/)"));
+    }
+
+    #[tokio::test]
+    async fn remove_names_what_pulp_removes_with_the_units() {
+        let repo = format!("{API}repositories/container/container/1/");
+        let (server, mut app, mut rx) = on_content(&repo, "ns/web", (5, 5, 6), ContentKind::Manifest, "remove/").await;
+        let units = [format!("{API}content/container/manifests/1/"), format!("{API}content/container/manifests/2/")];
+        app.list.marked.extend(units.iter().cloned());
+        actions::run(&mut app, Act::RemoveContent, json!({ "pulp_href": units[0], "digest": DIGEST }));
+        settle(&mut app, &mut rx).await;
+        let Some(Modal::Confirm { lines, typed, on_yes: Some(yes), .. }) = app.modal.take() else { panic!("no confirm") };
+        assert_eq!(
+            lines,
+            [
+                "Remove 2 unit(s) from ns/web in a new version.",
+                "Pulp also removes what only they use: the tags of a removed manifest, and the manifests and blobs that nothing else in the version uses."
+            ]
+        );
+        assert_eq!(typed, None);
+        assert!(bodies(&server, "POST", &format!("{repo}remove/")).await.is_empty(), "nothing is sent before a yes");
+        yes(&mut app);
+        settle(&mut app, &mut rx).await;
+        assert_eq!(bodies(&server, "POST", &format!("{repo}remove/")).await, [json!({ "content_units": units })]);
+        let notices: Vec<_> = app.notices.iter().map(|n| n.text.clone()).collect();
+        assert!(notices.contains(&"removed 2 unit(s): now showing version 6".to_string()), "{notices:?}");
+    }
+
+    #[tokio::test]
+    async fn add_to_a_push_repository_is_refused_in_the_form() {
+        let repo = format!("{API}repositories/container/container/1/");
+        let push = format!("{API}repositories/container/container-push/2/");
+        let (server, mut app, _rx) = on_content(&repo, "ns/web", (5, 5, 6), ContentKind::Tag, "add/").await;
+        actions::run(&mut app, Act::AddToRepo, json!({ "pulp_href": format!("{API}content/container/tags/1/"), "name": "1" }));
+        let Some(Modal::Form { mut form, mut submit }) = app.modal.take() else { panic!("no form") };
+        set(&mut form, "target", &push);
+        assert_eq!(submit(&mut app, &form), Err("a push repository has no add/: pick a container repository".to_string()));
+        assert!(bodies(&server, "POST", &format!("{push}add/")).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn add_sends_the_units_to_the_target_and_names_its_new_version() {
+        let (repo, dst) = (format!("{API}repositories/container/container/1/"), format!("{API}repositories/container/container/2/"));
+        let (server, mut app, mut rx) = on_content(&repo, "src", (1, 1, 1), ContentKind::Manifest, "add/").await;
+        get(&server, &dst, json!({ "pulp_href": dst, "name": "dst" })).await;
+        answer(&server, "POST", &format!("{dst}add/"), 202, json!({ "task": format!("{API}tasks/2/") })).await;
+        let done =
+            json!({ "pulp_href": format!("{API}tasks/2/"), "state": "completed", "created_resources": [format!("{dst}versions/4/")] });
+        get(&server, &format!("{API}tasks/2/"), done).await;
+        let unit = format!("{API}content/container/manifests/1/");
+        actions::run(&mut app, Act::AddToRepo, json!({ "pulp_href": unit, "digest": DIGEST }));
+        fill_and_submit(&mut app, &[("target", &dst)]);
+        settle(&mut app, &mut rx).await;
+        assert_eq!(bodies(&server, "POST", &format!("{dst}add/")).await, [json!({ "content_units": [unit] })]);
+        let notices: Vec<_> = app.notices.iter().map(|n| n.text.clone()).collect();
+        assert!(notices.contains(&"added 1 unit(s) to dst: version 4".to_string()), "{notices:?}");
+    }
+
+    async fn copy_form(server: &wiremock::MockServer) -> (crate::tui::app::App, Rx) {
+        let (mut app, rx) = connected(server).await;
+        app.list.kind = repos(RepoKind::Sync);
+        (app, rx)
+    }
+
+    #[tokio::test]
+    async fn copy_from_a_version_sends_the_source_version() {
+        let server = wiremock::MockServer::start().await;
+        let (dst, src) = (format!("{API}repositories/container/container/1/"), format!("{API}repositories/container/container-push/2/"));
+        for path in ["copy_tags/", "copy_manifests/"] {
+            answer(&server, "POST", &format!("{dst}{path}"), 202, json!({ "task": format!("{API}tasks/1/") })).await;
+        }
+        let (mut app, mut rx) = copy_form(&server).await;
+        let row = json!({ "pulp_href": dst, "name": "dst" });
+        actions::run(&mut app, Act::CopyContent, row.clone());
+        fill_and_submit(&mut app, &[("what", "tags"), ("source", &src), ("number", "3"), ("names", "1, latest")]);
+        settle(&mut app, &mut rx).await;
+        let version = json!({ "source_repository_version": format!("{src}versions/3/"), "names": ["1", "latest"] });
+        assert_eq!(bodies(&server, "POST", &format!("{dst}copy_tags/")).await, [version]);
+        actions::run(&mut app, Act::CopyContent, row);
+        fill_and_submit(&mut app, &[("what", "manifests"), ("source", &src), ("digests", DIGEST)]);
+        settle(&mut app, &mut rx).await;
+        let latest = json!({ "source_repository": src, "digests": [DIGEST] });
+        assert_eq!(bodies(&server, "POST", &format!("{dst}copy_manifests/")).await, [latest]);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_media_type_is_refused() {
+        let server = wiremock::MockServer::start().await;
+        let (dst, src) = (format!("{API}repositories/container/container/1/"), format!("{API}repositories/container/container-push/2/"));
+        let (mut app, _rx) = copy_form(&server).await;
+        let mut caps = Capabilities::default();
+        caps.refs.insert(("ManifestCopy".into(), "media_types".into()), "MediaTypesEnum".into());
+        caps.enums.insert("MediaTypesEnum".into(), vec!["application/a".into(), "application/b".into()]);
+        app.conn.as_mut().unwrap().caps = caps.into();
+        actions::run(&mut app, Act::CopyContent, json!({ "pulp_href": dst, "name": "dst" }));
+        let Some(Modal::Form { mut form, mut submit }) = app.modal.take() else { panic!("no form") };
+        let help = form.fields.iter().find(|f| f.key == "media_types").map(|f| f.help.clone());
+        assert_eq!(help.as_deref(), Some("comma-separated; empty = all; Pulp takes: application/a, application/b"));
+        for (k, v) in [("what", "manifests"), ("source", src.as_str()), ("media_types", "application/a, text/bogus")] {
+            set(&mut form, k, v);
+        }
+        assert_eq!(submit(&mut app, &form), Err("unknown media type text/bogus: Pulp takes application/a, application/b".to_string()));
+        assert!(bodies(&server, "POST", &format!("{dst}copy_manifests/")).await.is_empty());
     }
 }
