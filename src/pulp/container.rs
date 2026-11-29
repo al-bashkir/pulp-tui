@@ -225,35 +225,49 @@ pub async fn deleted_with(c: &PulpClient, caps: &Capabilities, d: &Value) -> Res
 pub struct NamespaceImpact {
     pub distributions: Vec<String>,
     pub pull_through: Vec<String>,
+    /// Distributions of other namespaces that a pull-through distribution of this one lists: Pulp deletes them with it
+    /// (database cascade), but not their repositories.
+    pub linked: Vec<String>,
     pub repositories: Vec<Gone>,
 }
 
 /// What Pulp deletes with namespace `ns` (pulp_container `ContainerNamespaceViewSet.destroy`): its distributions
 /// (`namespace` is its href, filtered here: a pull-through list has no namespace filter), its pull-through distributions
-/// (database cascade), and for each distribution what `deleted_with` names. A row without `namespace` fails the read:
-/// counting 0 would let the confirm name less than Pulp deletes.
+/// (database cascade), and for each distribution what `deleted_with` names. A pull-through distribution also takes the
+/// distributions it lists, in any namespace (`ContainerDistribution.pull_through_distribution`, CASCADE): those of
+/// other namespaces are `linked`, and their repositories stay. A row without `namespace`, or a pull-through row without
+/// `distributions`, fails the read: counting 0 would let the confirm name less than Pulp deletes.
 pub async fn namespace_impact(c: &PulpClient, caps: &Capabilities, ns: &Value) -> Result<NamespaceImpact> {
     let href = text(ns, "pulp_href");
+    let in_ns = |d: &Value| -> Result<bool> {
+        let owner = d.get("namespace");
+        Ok(*owner.ok_or_else(|| PulpError::Decode(format!("distribution {} has no namespace field", text(d, "name"))))? == href)
+    };
     let mut impact = NamespaceImpact::default();
-    for (kind, fields) in [(DistKind::Container, "name,namespace,repository"), (DistKind::PullThrough, "name,namespace")] {
-        if !caps.has_endpoint(kind.collection()) {
-            continue;
-        }
-        let all: Vec<Value> = c.list_all(&c.api(kind.collection()), &[("fields", fields.into())], 100_000).await?;
-        for d in all {
-            let Some(owner) = d.get("namespace") else {
-                return Err(PulpError::Decode(format!("distribution {} has no namespace field", text(&d, "name"))));
-            };
-            if *owner != href {
+    let mut made: Vec<String> = vec![];
+    if caps.has_endpoint(DistKind::PullThrough.collection()) {
+        let q = [("fields", "name,namespace,distributions".to_string())];
+        let hubs: Vec<Value> = c.list_all(&c.api(DistKind::PullThrough.collection()), &q, 100_000).await?;
+        for d in &hubs {
+            if !in_ns(d)? {
                 continue;
             }
-            match kind {
-                DistKind::PullThrough => impact.pull_through.push(text(&d, "name")),
-                DistKind::Container => {
-                    impact.distributions.push(text(&d, "name"));
-                    let gone = deleted_with(c, caps, &d).await?;
-                    impact.repositories.extend(gone.filter(|g| !impact.repositories.iter().any(|r| r.href == g.href)));
-                }
+            let Some(list) = d["distributions"].as_array() else {
+                return Err(PulpError::Decode(format!("pull-through distribution {} has no distributions field", text(d, "name"))));
+            };
+            made.extend(list.iter().filter_map(Value::as_str).map(String::from));
+            impact.pull_through.push(text(d, "name"));
+        }
+    }
+    if caps.has_endpoint(DistKind::Container.collection()) {
+        let q = [("fields", "pulp_href,name,namespace,repository".to_string())];
+        for d in c.list_all::<Value>(&c.api(DistKind::Container.collection()), &q, 100_000).await? {
+            if in_ns(&d)? {
+                impact.distributions.push(text(&d, "name"));
+                let gone = deleted_with(c, caps, &d).await?;
+                impact.repositories.extend(gone.filter(|g| !impact.repositories.iter().any(|r| r.href == g.href)));
+            } else if made.contains(&text(&d, "pulp_href")) {
+                impact.linked.push(text(&d, "name"));
             }
         }
     }

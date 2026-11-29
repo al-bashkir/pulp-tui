@@ -2008,16 +2008,18 @@ async fn namespace_impact_names_its_distributions_and_the_repositories_that_go()
             .await;
     }
     let page = |rows: Value| json!({ "count": rows.as_array().unwrap().len(), "next": null, "results": rows });
-    let d = |name: &str, namespace: &str, repo: &str| json!({ "name": name, "namespace": namespace, "repository": repo });
-    serve_json(
-        &server,
-        &dists,
-        page(json!([d("ns/a", &ns, &push), d("ns/b", &ns, &sync), d("other/c", &other, &sync2), d("ns/v", &ns, "")])),
-    )
-    .await;
+    let d = |name: &str, namespace: &str, repo: &str| json!({ "pulp_href": format!("{dists}{name}/"), "name": name, "namespace": namespace, "repository": repo });
+    // `other/c` is listed by `ns-hub`: Pulp deletes it with the hub (database cascade) but not its repository.
+    // `other/d` is not listed by any hub of `ns`.
+    let rows =
+        [d("ns/a", &ns, &push), d("ns/b", &ns, &sync), d("other/c", &other, &sync2), d("other/d", &other, &sync2), d("ns/v", &ns, "")];
+    serve_json(&server, &dists, page(json!(rows))).await;
     let pull = format!("{API}distributions/container/pull-through/");
-    let hubs =
-        json!([{ "name": "ns-hub", "namespace": ns }, { "name": "other-hub", "namespace": other }, { "name": "free", "namespace": null }]);
+    let hubs = json!([
+        { "name": "ns-hub", "namespace": ns, "distributions": [format!("{dists}other/c/")] },
+        { "name": "other-hub", "namespace": other, "distributions": [format!("{dists}ns/a/")] },
+        { "name": "free", "namespace": null, "distributions": [] },
+    ]);
     serve_json(&server, &pull, page(hubs)).await;
     let c = client(&server, |_, _| {});
     let (mut caps, mut caps_old) = (Capabilities::default(), Capabilities::default());
@@ -2026,6 +2028,7 @@ async fn namespace_impact_names_its_distributions_and_the_repositories_that_go()
     let impact = async |caps: &Capabilities| container::namespace_impact(&c, caps, &json!({ "pulp_href": ns })).await.unwrap();
     let i = impact(&caps).await;
     assert_eq!((i.distributions, i.pull_through), (["ns/a", "ns/b", "ns/v"].map(String::from).to_vec(), vec!["ns-hub".to_string()]));
+    assert_eq!(i.linked, ["other/c"], "listed by a pull-through distribution of the namespace; its repository stays");
     let gone = |kind, href: &String, name: &str| Gone { kind, href: href.clone(), name: name.into() };
     assert_eq!(i.repositories, [gone(RepoKind::Push, &push, "ns/p"), gone(RepoKind::Sync, &sync, "ns/web")]);
     assert_eq!(impact(&caps_old).await.repositories, [gone(RepoKind::Push, &push, "ns/p")], "this server deletes only push repositories");
@@ -2044,5 +2047,19 @@ async fn namespace_impact_fails_when_a_row_has_no_namespace() {
     let r =
         container::namespace_impact(&c, &Capabilities::default(), &json!({ "pulp_href": format!("{API}pulp_container/namespaces/1/") }))
             .await;
+    assert!(r.is_err(), "{:?}", r.map(|i| i.pull_through));
+}
+
+/// A pull-through row without `distributions` fails the impact read: the distributions it lists go with it.
+#[tokio::test]
+async fn namespace_impact_fails_when_a_pull_through_has_no_distributions() {
+    use pulp_tui::pulp::container;
+    let server = MockServer::start().await;
+    let ns = format!("{API}pulp_container/namespaces/1/");
+    let page = json!({ "count": 1, "next": null, "results": [{ "name": "hub", "namespace": ns }] });
+    serve_json(&server, &format!("{API}distributions/container/container/"), json!({ "count": 0, "next": null, "results": [] })).await;
+    serve_json(&server, &format!("{API}distributions/container/pull-through/"), page).await;
+    let c = client(&server, |_, _| {});
+    let r = container::namespace_impact(&c, &Capabilities::default(), &json!({ "pulp_href": ns })).await;
     assert!(r.is_err(), "{:?}", r.map(|i| i.pull_through));
 }

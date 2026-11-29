@@ -74,6 +74,7 @@ fn namespace_delete_lines(name: &str, i: &container::NamespaceImpact) -> Vec<Str
         .chain([
             counted("distribution(s)", &i.distributions),
             counted("pull-through distribution(s)", &i.pull_through),
+            counted("distribution(s) in other namespaces, linked to its pull-through distributions", &i.linked),
             counted("repository(ies) that go with their distribution", &repos),
         ])
         .chain([Some("Pulp cannot undo this.".to_string())])
@@ -1060,7 +1061,12 @@ mod tests {
         let d = |n: u32, name: &str, ns: &str, repo: &str| ctr_dist(n, name, name, json!({ "namespace": ns, "repository": repo }));
         let all = page(json!([d(1, "ns/a", NS, PUSH), d(2, "ns/b", NS, SYNC), d(3, "other/c", other, "")]));
         get(server, &format!("{API}distributions/container/container/"), all).await;
-        let hubs = page(json!([{ "name": "ns-hub", "namespace": NS }, { "name": "other-hub", "namespace": other }]));
+        // `other/c` is listed by `ns-hub`: it goes with the hub, but its repository stays.
+        let linked = format!("{API}distributions/container/container/3/");
+        let hubs = page(json!([
+            { "name": "ns-hub", "namespace": NS, "distributions": [linked] },
+            { "name": "other-hub", "namespace": other, "distributions": [] },
+        ]));
         get(server, &format!("{API}distributions/container/pull-through/"), hubs).await;
     }
 
@@ -1080,6 +1086,7 @@ mod tests {
                 "Delete namespace ns and everything in it:",
                 "  2 distribution(s): ns/a, ns/b",
                 "  1 pull-through distribution(s): ns-hub",
+                "  1 distribution(s) in other namespaces, linked to its pull-through distributions: other/c",
                 "  2 repository(ies) that go with their distribution: ns/p (push), ns/web",
                 "Pulp cannot undo this."
             ]
