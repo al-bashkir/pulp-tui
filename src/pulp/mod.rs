@@ -1,9 +1,10 @@
 //! Pulp REST API layer: transport (`client`), capability discovery (`caps`),
 //! typed models (`models`), plugin-independent operations (`ops`) and per-plugin
-//! operations (`rpm`, `file`, `deb`).
+//! operations (`rpm`, `file`, `deb`, `container`).
 
 pub mod caps;
 pub mod client;
+pub mod container;
 pub mod deb;
 pub mod file;
 pub mod models;

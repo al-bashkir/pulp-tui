@@ -1,0 +1,295 @@
+//! pulp_container: every endpoint, schema and content type of the plugin, and the parse of a repository href.
+//! A container family beside `RepoType`: the plugin has two repository kinds, two remote kinds and two
+//! distribution kinds, so it does not fit the one-collection-per-type shape of `RepoType`.
+
+use super::models::{ContentType, text};
+
+/// Key of the plugin in the status `versions` list.
+pub const COMPONENT: &str = "container";
+/// Namespaces of a registry (`pulp_container/namespaces/`).
+pub const NAMESPACES: &str = "pulp_container/namespaces/";
+
+/// The two repository kinds of the plugin. `podman push` makes a `Sync` repository, not a `Push` one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepoKind {
+    Sync,
+    Push,
+}
+
+impl RepoKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            RepoKind::Sync => "Container",
+            RepoKind::Push => "Container push",
+        }
+    }
+    pub fn collection(self) -> &'static str {
+        match self {
+            RepoKind::Sync => "repositories/container/container/",
+            RepoKind::Push => "repositories/container/container-push/",
+        }
+    }
+    pub fn schema(self) -> &'static str {
+        match self {
+            RepoKind::Sync => "container.ContainerRepository",
+            RepoKind::Push => "container.ContainerPushRepository",
+        }
+    }
+    /// OpenAPI path of `{repo}<action>` (for `has_operation`).
+    pub fn endpoint(self, action: &str) -> String {
+        match self {
+            RepoKind::Sync => format!("{{container_container_repository_href}}{action}"),
+            RepoKind::Push => format!("{{container_container_push_repository_href}}{action}"),
+        }
+    }
+    /// OpenAPI path of the repair of a repository version.
+    pub fn version_repair(self) -> &'static str {
+        match self {
+            RepoKind::Sync => "{container_container_repository_version_href}repair/",
+            RepoKind::Push => "{container_container_push_repository_version_href}repair/",
+        }
+    }
+    /// The kind of a repository href or a repository version href; `None` for any other href.
+    pub fn from_href(href: &str) -> Option<RepoKind> {
+        [RepoKind::Sync, RepoKind::Push].into_iter().find(|k| href.contains(&format!("/{}", k.collection())))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteKind {
+    Container,
+    PullThrough,
+}
+
+impl RemoteKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            RemoteKind::Container => "Container",
+            RemoteKind::PullThrough => "Pull-through",
+        }
+    }
+    pub fn collection(self) -> &'static str {
+        match self {
+            RemoteKind::Container => "remotes/container/container/",
+            RemoteKind::PullThrough => "remotes/container/pull-through/",
+        }
+    }
+    pub fn schema(self) -> &'static str {
+        match self {
+            RemoteKind::Container => "container.ContainerRemote",
+            RemoteKind::PullThrough => "container.ContainerPullThroughRemote",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DistKind {
+    Container,
+    PullThrough,
+}
+
+impl DistKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            DistKind::Container => "Container",
+            DistKind::PullThrough => "Pull-through",
+        }
+    }
+    pub fn collection(self) -> &'static str {
+        match self {
+            DistKind::Container => "distributions/container/container/",
+            DistKind::PullThrough => "distributions/container/pull-through/",
+        }
+    }
+    pub fn schema(self) -> &'static str {
+        match self {
+            DistKind::Container => "container.ContainerDistribution",
+            DistKind::PullThrough => "container.ContainerPullThroughDistribution",
+        }
+    }
+}
+
+/// The content types of a container repository version, in the order of `CONTENT_TYPES`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentKind {
+    Tag,
+    Manifest,
+    Blob,
+    Signature,
+}
+
+impl ContentKind {
+    pub const ALL: [ContentKind; 4] = [ContentKind::Tag, ContentKind::Manifest, ContentKind::Blob, ContentKind::Signature];
+
+    /// The next kind, from the last one to the first.
+    pub fn next(self) -> ContentKind {
+        Self::ALL[(self as usize + 1) % Self::ALL.len()]
+    }
+    pub fn content_type(self) -> &'static ContentType {
+        &CONTENT_TYPES[self as usize]
+    }
+    /// OpenAPI path of `set_label/` of a unit.
+    pub fn label_endpoint(self) -> &'static str {
+        match self {
+            ContentKind::Tag => "{container_tag_href}set_label/",
+            ContentKind::Manifest => "{container_manifest_href}set_label/",
+            ContentKind::Blob => "{container_blob_href}set_label/",
+            ContentKind::Signature => "{container_manifest_signature_href}set_label/",
+        }
+    }
+}
+
+/// In `ContentKind::ALL` order. A tag that names another manifest has another unit href, so a compare shows it changed.
+pub const CONTENT_TYPES: &[ContentType] = &[
+    ContentType { label: "tags", path: "content/container/tags/", fields: "name", key: |v| format!("tag {}", text(v, "name")) },
+    ContentType {
+        label: "manifests",
+        path: "content/container/manifests/",
+        fields: "digest",
+        key: |v| format!("manifest {}", text(v, "digest")),
+    },
+    ContentType { label: "blobs", path: "content/container/blobs/", fields: "digest", key: |v| format!("blob {}", text(v, "digest")) },
+    ContentType {
+        label: "signatures",
+        path: "content/container/signatures/",
+        fields: "name",
+        key: |v| format!("signature {}", text(v, "name")),
+    },
+];
+
+/// Href of a `Sync` repository. Only `Repo::parse` makes one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncRepo(String);
+
+/// Href of a `Push` repository. Only `Repo::parse` makes one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushRepo(String);
+
+impl SyncRepo {
+    pub fn href(&self) -> &str {
+        &self.0
+    }
+}
+
+impl PushRepo {
+    pub fn href(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A container repository whose kind is known: parse the href once, then match on the kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Repo {
+    Sync(SyncRepo),
+    Push(PushRepo),
+}
+
+impl Repo {
+    pub fn parse(href: &str) -> Option<Repo> {
+        Some(match RepoKind::from_href(href)? {
+            RepoKind::Sync => Repo::Sync(SyncRepo(href.to_string())),
+            RepoKind::Push => Repo::Push(PushRepo(href.to_string())),
+        })
+    }
+    pub fn href(&self) -> &str {
+        match self {
+            Repo::Sync(r) => r.href(),
+            Repo::Push(r) => r.href(),
+        }
+    }
+    pub fn kind(&self) -> RepoKind {
+        match self {
+            Repo::Sync(_) => RepoKind::Sync,
+            Repo::Push(_) => RepoKind::Push,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn container_hrefs_parse_once_into_their_kind() {
+        let sync = "/pulp/api/v3/repositories/container/container/0190ab/";
+        let push = "/pulp/api/v3/repositories/container/container-push/0190cd/";
+        assert_eq!(RepoKind::from_href(sync), Some(RepoKind::Sync));
+        assert_eq!(RepoKind::from_href(&format!("{push}versions/2/")), Some(RepoKind::Push));
+        for other in [
+            "/pulp/api/v3/remotes/container/container/1/",
+            "/pulp/api/v3/distributions/container/container/1/",
+            "/pulp/api/v3/content/container/tags/1/",
+            "/pulp/api/v3/repositories/rpm/rpm/1/",
+        ] {
+            assert_eq!(RepoKind::from_href(other), None, "{other}");
+            assert!(Repo::parse(other).is_none(), "{other}");
+        }
+        assert!(matches!(Repo::parse(push), Some(Repo::Push(_))));
+        assert_eq!(Repo::parse(sync).map(|r| (r.kind(), r.href().to_string())), Some((RepoKind::Sync, sync.to_string())));
+        assert_eq!(crate::pulp::RepoType::from_href(sync), None);
+    }
+
+    #[test]
+    fn container_collections_and_schemas_are_the_servers() {
+        let repo = |k: RepoKind| (k.label(), k.collection(), k.schema(), k.endpoint("tag/"), k.version_repair());
+        assert_eq!(
+            repo(RepoKind::Sync),
+            (
+                "Container",
+                "repositories/container/container/",
+                "container.ContainerRepository",
+                "{container_container_repository_href}tag/".to_string(),
+                "{container_container_repository_version_href}repair/"
+            )
+        );
+        assert_eq!(
+            repo(RepoKind::Push),
+            (
+                "Container push",
+                "repositories/container/container-push/",
+                "container.ContainerPushRepository",
+                "{container_container_push_repository_href}tag/".to_string(),
+                "{container_container_push_repository_version_href}repair/"
+            )
+        );
+        let remote = |k: RemoteKind| (k.label(), k.collection(), k.schema());
+        assert_eq!(remote(RemoteKind::Container), ("Container", "remotes/container/container/", "container.ContainerRemote"));
+        assert_eq!(
+            remote(RemoteKind::PullThrough),
+            ("Pull-through", "remotes/container/pull-through/", "container.ContainerPullThroughRemote")
+        );
+        let dist = |k: DistKind| (k.label(), k.collection(), k.schema());
+        assert_eq!(dist(DistKind::Container), ("Container", "distributions/container/container/", "container.ContainerDistribution"));
+        assert_eq!(
+            dist(DistKind::PullThrough),
+            ("Pull-through", "distributions/container/pull-through/", "container.ContainerPullThroughDistribution")
+        );
+        let content = |k: ContentKind| {
+            let t = k.content_type();
+            (t.label, t.path, t.fields, k.label_endpoint())
+        };
+        assert_eq!(content(ContentKind::Tag), ("tags", "content/container/tags/", "name", "{container_tag_href}set_label/"));
+        assert_eq!(
+            content(ContentKind::Manifest),
+            ("manifests", "content/container/manifests/", "digest", "{container_manifest_href}set_label/")
+        );
+        assert_eq!(content(ContentKind::Blob), ("blobs", "content/container/blobs/", "digest", "{container_blob_href}set_label/"));
+        assert_eq!(
+            content(ContentKind::Signature),
+            ("signatures", "content/container/signatures/", "name", "{container_manifest_signature_href}set_label/")
+        );
+        assert_eq!((COMPONENT, NAMESPACES), ("container", "pulp_container/namespaces/"));
+    }
+
+    #[test]
+    fn container_content_keys_name_the_type_and_the_unit() {
+        let key = |k: ContentKind, v: Value| (k.content_type().key)(&v);
+        assert_eq!(key(ContentKind::Tag, json!({ "name": "latest" })), "tag latest");
+        assert_eq!(key(ContentKind::Manifest, json!({ "digest": "sha256:ab" })), "manifest sha256:ab");
+        assert_eq!(key(ContentKind::Blob, json!({ "digest": "sha256:cd" })), "blob sha256:cd");
+        assert_eq!(key(ContentKind::Signature, json!({ "name": "sha256:ab@sig" })), "signature sha256:ab@sig");
+        assert_eq!(CONTENT_TYPES.iter().map(|c| c.path).collect::<Vec<_>>(), ContentKind::ALL.map(|k| k.content_type().path));
+        assert_eq!((ContentKind::Tag.next(), ContentKind::Signature.next()), (ContentKind::Manifest, ContentKind::Tag));
+    }
+}
