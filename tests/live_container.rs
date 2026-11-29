@@ -315,3 +315,61 @@ async fn distribution_delete_names_exactly_what_pulp_deletes() {
     let ns = row(&app, "name", &prefix).unwrap_or_else(|| panic!("no namespace {prefix}: {:?}", app.list.items));
     cleanup(&c, &[ns["pulp_href"].as_str().unwrap()]).await;
 }
+
+/// The namespace delete confirm names the distributions that Pulp deletes with the namespace and the repositories that
+/// go with them; after the delete they are gone. A namespace made through the form is not touched.
+#[tokio::test]
+async fn namespace_delete_names_everything_it_deletes() {
+    if !live_enabled() {
+        return;
+    }
+    let c = client();
+    let (mut app, mut rx) = app().await;
+    let caps = app.conn.as_ref().unwrap().caps.clone();
+    if !caps.supports(Feature::Container) {
+        eprintln!("skipping: the server has no pulp_container plugin");
+        return;
+    }
+    let prefix = unique("it-ctr-ns");
+    let screen = Kind::Container(ContainerScreen::Namespaces);
+    let paths = [format!("{prefix}/a"), format!("{prefix}/b")];
+    let mut repos = vec![];
+    for path in &paths {
+        push(PULP1, 1, path, "1");
+        repos.push(pushed(&c, path).await["repository"].as_str().unwrap().to_string());
+    }
+
+    let other = format!("{prefix}x");
+    open_list(&mut app, &mut rx, screen.clone(), &other).await;
+    run(&mut app, Act::Create, Value::Null);
+    fill(&mut app, &[("name", &other)]);
+    settle_tasks(&mut app, &mut rx).await;
+    open_list(&mut app, &mut rx, screen.clone(), &prefix).await;
+    let ns = row(&app, "name", &prefix).unwrap_or_else(|| panic!("no namespace {prefix}: {:?}", app.list.items));
+    let other_ns = row(&app, "name", &other).unwrap_or_else(|| panic!("no namespace {other}: {:?} {:?}", app.list.items, texts(&app)));
+
+    run(&mut app, Act::Delete, ns);
+    settle(&mut app, &mut rx).await;
+    let (lines, typed) = yes(&mut app);
+    assert_eq!(typed.as_deref(), Some(prefix.as_str()), "{lines:?}");
+    assert_eq!(lines[0], format!("Delete namespace {prefix} and everything in it:"), "{lines:?}");
+    assert!(lines[1].starts_with("  2 distribution(s): ") && paths.iter().all(|p| lines[1].contains(p)), "{lines:?}");
+    // A push repository always goes; a container repository that one distribution serves, only on newer servers.
+    let goes = |repo: &String| RepoKind::from_href(repo) == Some(RepoKind::Push) || container::deletes_sole_repository(&caps);
+    let named = lines.iter().find(|l| l.contains("repository(ies)")).cloned().unwrap_or_default();
+    assert_eq!(lines.last().map(String::as_str), Some("Pulp cannot undo this."), "{lines:?}");
+    settle_tasks(&mut app, &mut rx).await;
+    for (repo, path) in repos.iter().zip(&paths) {
+        assert_eq!(gone(&c, repo).await, goes(repo), "{repo}: {lines:?}");
+        assert_eq!(named.contains(path.as_str()), goes(repo), "{path}: {lines:?}");
+    }
+    let q = [("base_path__contains", format!("{prefix}/"))];
+    let near: Page<Value> = c.list(&c.api(DistKind::Container.collection()), &q).await.unwrap();
+    let left: Vec<&Value> =
+        near.results.iter().filter(|d| d["base_path"].as_str().is_some_and(|p| p.starts_with(&format!("{prefix}/")))).collect();
+    assert!(left.is_empty(), "no distribution of the namespace is left: {left:?}");
+    open_list(&mut app, &mut rx, screen, &prefix).await;
+    assert_eq!(row(&app, "name", &prefix), None, "the namespace is gone");
+    assert!(row(&app, "name", &other).is_some(), "the namespace {other} stays");
+    cleanup(&c, &[other_ns["pulp_href"].as_str().unwrap()]).await;
+}

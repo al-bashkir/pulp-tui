@@ -1983,3 +1983,66 @@ async fn the_only_distribution_of_a_container_repository_takes_it_along() {
     assert_eq!(gone(&caps, json!({ "repository": null, "repository_version": format!("{push}versions/1/") })).await, None);
     assert_eq!(gone(&caps, json!({ "repository": null, "repository_version": null })).await, None);
 }
+
+/// pulp_container `ContainerNamespaceViewSet.destroy`: a namespace delete takes its distributions (container and
+/// pull-through) and, for each container distribution, what a distribution delete takes. The lists have no namespace
+/// filter that both kinds share, so the client filters on `namespace`.
+#[tokio::test]
+async fn namespace_impact_names_its_distributions_and_the_repositories_that_go() {
+    use pulp_tui::pulp::container::{self, Gone, PUSH_MIGRATE, RepoKind};
+    let server = MockServer::start().await;
+    let ns = format!("{API}pulp_container/namespaces/1/");
+    let other = format!("{API}pulp_container/namespaces/2/");
+    let push = format!("{API}repositories/container/container-push/1/");
+    let (sync, sync2) = (format!("{API}repositories/container/container/1/"), format!("{API}repositories/container/container/2/"));
+    serve_json(&server, &push, json!({ "name": "ns/p" })).await;
+    serve_json(&server, &sync, json!({ "name": "ns/web" })).await;
+    serve_json(&server, &sync2, json!({ "name": "other/web" })).await;
+    let dists = format!("{API}distributions/container/container/");
+    for (repo, n) in [(&sync, 1), (&sync2, 1)] {
+        Mock::given(method("GET"))
+            .and(path(&dists))
+            .and(query_param("repository", repo.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "count": n, "next": null, "results": [] })))
+            .mount(&server)
+            .await;
+    }
+    let page = |rows: Value| json!({ "count": rows.as_array().unwrap().len(), "next": null, "results": rows });
+    let d = |name: &str, namespace: &str, repo: &str| json!({ "name": name, "namespace": namespace, "repository": repo });
+    serve_json(
+        &server,
+        &dists,
+        page(json!([d("ns/a", &ns, &push), d("ns/b", &ns, &sync), d("other/c", &other, &sync2), d("ns/v", &ns, "")])),
+    )
+    .await;
+    let pull = format!("{API}distributions/container/pull-through/");
+    let hubs =
+        json!([{ "name": "ns-hub", "namespace": ns }, { "name": "other-hub", "namespace": other }, { "name": "free", "namespace": null }]);
+    serve_json(&server, &pull, page(hubs)).await;
+    let c = client(&server, |_, _| {});
+    let (mut caps, mut caps_old) = (Capabilities::default(), Capabilities::default());
+    caps.load_openapi(&json!({ "paths": { &dists: {}, &pull: {}, PUSH_MIGRATE: {} } }));
+    caps_old.load_openapi(&json!({ "paths": { &dists: {}, &pull: {} } }));
+    let impact = async |caps: &Capabilities| container::namespace_impact(&c, caps, &json!({ "pulp_href": ns })).await.unwrap();
+    let i = impact(&caps).await;
+    assert_eq!((i.distributions, i.pull_through), (["ns/a", "ns/b", "ns/v"].map(String::from).to_vec(), vec!["ns-hub".to_string()]));
+    let gone = |kind, href: &String, name: &str| Gone { kind, href: href.clone(), name: name.into() };
+    assert_eq!(i.repositories, [gone(RepoKind::Push, &push, "ns/p"), gone(RepoKind::Sync, &sync, "ns/web")]);
+    assert_eq!(impact(&caps_old).await.repositories, [gone(RepoKind::Push, &push, "ns/p")], "this server deletes only push repositories");
+}
+
+/// A server whose pull-through list has no `namespace` makes the impact read fail: counting 0 would let the confirm
+/// name less than Pulp deletes.
+#[tokio::test]
+async fn namespace_impact_fails_when_a_row_has_no_namespace() {
+    use pulp_tui::pulp::container;
+    let server = MockServer::start().await;
+    let page = json!({ "count": 1, "next": null, "results": [{ "name": "hub" }] });
+    serve_json(&server, &format!("{API}distributions/container/container/"), json!({ "count": 0, "next": null, "results": [] })).await;
+    serve_json(&server, &format!("{API}distributions/container/pull-through/"), page).await;
+    let c = client(&server, |_, _| {});
+    let r =
+        container::namespace_impact(&c, &Capabilities::default(), &json!({ "pulp_href": format!("{API}pulp_container/namespaces/1/") }))
+            .await;
+    assert!(r.is_err(), "{:?}", r.map(|i| i.pull_through));
+}

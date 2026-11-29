@@ -25,8 +25,60 @@ pub fn run(app: &mut App, screen: ContainerScreen, act: Act, item: Value) {
         (ContainerScreen::Repos(kind), act) => repo_action(app, kind, act, item),
         (ContainerScreen::Remotes(kind), act) => remote_action(app, kind, act, item),
         (ContainerScreen::Distributions(kind), act) => dist_action(app, kind, act, item),
+        (ContainerScreen::Namespaces, act) => namespace_action(app, act, item),
         _ => {}
     }
+}
+
+/// Form of a new namespace. `labels` is `pulp_labels`: it stays only when the server's schema has it.
+fn namespace_form(caps: Option<&Capabilities>) -> Form {
+    let mut fields = vec![Field::text("name", "Name").required()];
+    if caps.is_none_or(|c| c.has_field("container.ContainerNamespace", "pulp_labels")) {
+        fields.push(Field::text("labels", "Labels (k=v,...)"));
+    }
+    Form::new("New namespace", fields)
+}
+
+/// Create or delete of a namespace; Pulp has no edit.
+fn namespace_action(app: &mut App, act: Act, item: Value) {
+    let name = s(&item, "name");
+    match act {
+        Act::Create => app.form(namespace_form(caps(app).as_deref()), |app, f| {
+            let body = repo_body(f, false)?;
+            let label = format!("create namespace {}", f.get("name"));
+            submit(app, label, move |c| async move { Ok(c.post(&c.api(container::NAMESPACES), &body).await?) });
+            Ok(())
+        }),
+        Act::Delete => app.job(format!("impact of deleting namespace {name}"), move |ctx| async move {
+            let impact = container::namespace_impact(&ctx.client, &ctx.caps, &item).await?;
+            let lines = namespace_delete_lines(&name, &impact);
+            let href = s(&item, "pulp_href");
+            ap(move |app| {
+                app.confirm_danger(format!("Delete namespace {name}"), lines, &name.clone(), move |app| {
+                    submit(app, format!("delete namespace {name}"), move |c| async move { Ok(c.delete(&href).await?) })
+                })
+            })
+        }),
+        _ => {}
+    }
+}
+
+/// The confirm lines of a namespace delete: everything that goes with it; a line with 0 is left out.
+fn namespace_delete_lines(name: &str, i: &container::NamespaceImpact) -> Vec<String> {
+    let names = |v: &[String]| v.join(", ");
+    let repos: Vec<String> =
+        i.repositories.iter().map(|g| if g.kind == RepoKind::Push { format!("{} (push)", g.name) } else { g.name.clone() }).collect();
+    let counted = |what: &str, v: &[String]| (!v.is_empty()).then(|| format!("  {} {what}: {}", v.len(), names(v)));
+    [Some(format!("Delete namespace {name} and everything in it:"))]
+        .into_iter()
+        .chain([
+            counted("distribution(s)", &i.distributions),
+            counted("pull-through distribution(s)", &i.pull_through),
+            counted("repository(ies) that go with their distribution", &repos),
+        ])
+        .chain([Some("Pulp cannot undo this.".to_string())])
+        .flatten()
+        .collect()
 }
 
 /// URL schemes of a registry.
@@ -983,5 +1035,123 @@ mod tests {
             bodies(&server, "POST", &c).await,
             [json!({ "name": "hub", "base_path": "hub", "remote": "/r/1/", "distributions": ["/d/1/", "/d/2/"] })]
         );
+    }
+
+    fn namespaces() -> Kind {
+        Kind::Container(ContainerScreen::Namespaces)
+    }
+
+    const NS: &str = "/pulp/api/v3/pulp_container/namespaces/1/";
+
+    /// Serve the distribution lists and the repositories that the namespace delete reads (`NS` holds `a`, `b` and the
+    /// pull-through `hub`; `c` is in another namespace).
+    async fn serve_namespace(server: &wiremock::MockServer) {
+        use wiremock::matchers::{method, path, query_param};
+        get(server, SYNC, json!({ "name": "ns/web" })).await;
+        get(server, PUSH, json!({ "name": "ns/p" })).await;
+        let serving = wiremock::ResponseTemplate::new(200).set_body_json(page(json!([{}])));
+        wiremock::Mock::given(method("GET"))
+            .and(path(format!("{API}distributions/container/container/")))
+            .and(query_param("repository", SYNC))
+            .respond_with(serving)
+            .mount(server)
+            .await;
+        let other = "/pulp/api/v3/pulp_container/namespaces/2/";
+        let d = |n: u32, name: &str, ns: &str, repo: &str| ctr_dist(n, name, name, json!({ "namespace": ns, "repository": repo }));
+        let all = page(json!([d(1, "ns/a", NS, PUSH), d(2, "ns/b", NS, SYNC), d(3, "other/c", other, "")]));
+        get(server, &format!("{API}distributions/container/container/"), all).await;
+        let hubs = page(json!([{ "name": "ns-hub", "namespace": NS }, { "name": "other-hub", "namespace": other }]));
+        get(server, &format!("{API}distributions/container/pull-through/"), hubs).await;
+    }
+
+    #[tokio::test]
+    async fn namespace_delete_needs_the_typed_name() {
+        let server = wiremock::MockServer::start().await;
+        serve_namespace(&server).await;
+        answer(&server, "DELETE", NS, 202, json!({ "task": format!("{API}tasks/1/") })).await;
+        let (mut app, mut rx) = connected(&server).await;
+        app.list.kind = namespaces();
+        actions::run(&mut app, Act::Delete, json!({ "pulp_href": NS, "name": "ns" }));
+        settle(&mut app, &mut rx).await;
+        let Some(Modal::Confirm { lines, typed, on_yes, .. }) = app.modal.take() else { panic!("no confirm") };
+        assert_eq!(
+            lines,
+            [
+                "Delete namespace ns and everything in it:",
+                "  2 distribution(s): ns/a, ns/b",
+                "  1 pull-through distribution(s): ns-hub",
+                "  2 repository(ies) that go with their distribution: ns/p (push), ns/web",
+                "Pulp cannot undo this."
+            ]
+        );
+        assert_eq!(typed.as_deref(), Some("ns"));
+        assert!(bodies(&server, "DELETE", NS).await.is_empty(), "nothing is deleted before the typed name");
+        on_yes.unwrap()(&mut app);
+        settle(&mut app, &mut rx).await;
+        assert_eq!(bodies(&server, "DELETE", NS).await.len(), 1);
+        let others = server.received_requests().await.unwrap().iter().filter(|r| r.method.as_str() == "DELETE").count();
+        assert_eq!(others, 1, "only the namespace: Pulp deletes what the lines name with it");
+    }
+
+    #[tokio::test]
+    async fn an_empty_namespace_delete_leaves_out_the_lines_with_zero() {
+        let server = wiremock::MockServer::start().await;
+        get(&server, &format!("{API}distributions/container/container/"), page(json!([]))).await;
+        get(&server, &format!("{API}distributions/container/pull-through/"), page(json!([]))).await;
+        let (mut app, mut rx) = connected(&server).await;
+        app.list.kind = namespaces();
+        actions::run(&mut app, Act::Delete, json!({ "pulp_href": NS, "name": "ns" }));
+        settle(&mut app, &mut rx).await;
+        let Some(Modal::Confirm { lines, .. }) = app.modal.take() else { panic!("no confirm") };
+        assert_eq!(lines, ["Delete namespace ns and everything in it:", "Pulp cannot undo this."]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_impact_read_ends_the_namespace_delete_without_a_confirm() {
+        let server = wiremock::MockServer::start().await;
+        serve_namespace(&server).await;
+        // The repository of `ns/a` cannot be read.
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(PUSH))
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let (mut app, mut rx) = connected(&server).await;
+        app.list.kind = namespaces();
+        actions::run(&mut app, Act::Delete, json!({ "pulp_href": NS, "name": "ns" }));
+        settle(&mut app, &mut rx).await;
+        assert!(!matches!(app.modal, Some(Modal::Confirm { .. })), "no confirm after a failed read");
+        let sent = server.received_requests().await.unwrap();
+        assert!(sent.iter().all(|r| r.method.as_str() != "DELETE"), "no DELETE");
+    }
+
+    #[tokio::test]
+    async fn namespace_create_sends_the_name_and_labels() {
+        let server = wiremock::MockServer::start().await;
+        let c = format!("{API}pulp_container/namespaces/");
+        answer(&server, "POST", &c, 202, json!({ "task": format!("{API}tasks/1/") })).await;
+        let (mut app, mut rx) = connected(&server).await;
+        app.list.kind = namespaces();
+        actions::run(&mut app, Act::Create, json!(null));
+        fill_and_submit(&mut app, &[("name", "team"), ("labels", "a=b")]);
+        settle(&mut app, &mut rx).await;
+        assert_eq!(bodies(&server, "POST", &c).await, [json!({ "name": "team", "pulp_labels": { "a": "b" } })]);
+    }
+
+    #[test]
+    fn namespaces_have_no_edit() {
+        assert_eq!(ContainerScreen::Namespaces.actions(), [Act::Create, Act::Delete, Act::ObjectRoles, Act::Inspect]);
+        assert!(!ContainerScreen::Namespaces.actions().contains(&Act::Edit), "Pulp has no PATCH for a namespace");
+    }
+
+    #[test]
+    fn the_namespace_form_follows_the_schema() {
+        use super::namespace_form;
+        let keys = |caps: Option<&Capabilities>| namespace_form(caps).fields.into_iter().map(|f| (f.key, f.required)).collect::<Vec<_>>();
+        assert_eq!(keys(None), [("name".to_string(), true), ("labels".to_string(), false)]);
+        let mut caps = Capabilities::default();
+        caps.schemas.insert("container.ContainerNamespace".into(), ["name"].map(String::from).into());
+        assert_eq!(keys(Some(&caps)), [("name".to_string(), true)], "a server without pulp_labels has no labels field");
     }
 }

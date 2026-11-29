@@ -3,7 +3,7 @@
 //! distribution kinds, so it does not fit the one-collection-per-type shape of `RepoType`.
 
 use super::Capabilities;
-use super::client::{Page, PulpClient, Result};
+use super::client::{Page, PulpClient, PulpError, Result};
 use super::models::{ContentType, Distribution, text};
 use super::ops::repo_of_version;
 use serde_json::Value;
@@ -217,6 +217,47 @@ pub async fn deleted_with(c: &PulpClient, caps: &Capabilities, d: &Value) -> Res
     }
     let r: Value = c.get(repo.href(), &[("fields", "name".into())]).await?;
     Ok(Some(Gone { kind: repo.kind(), href: repo.href().into(), name: text(&r, "name") }))
+}
+
+/// What Pulp deletes with a namespace: the names of its distributions and pull-through distributions, and the
+/// repositories that go with those distributions (once each).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NamespaceImpact {
+    pub distributions: Vec<String>,
+    pub pull_through: Vec<String>,
+    pub repositories: Vec<Gone>,
+}
+
+/// What Pulp deletes with namespace `ns` (pulp_container `ContainerNamespaceViewSet.destroy`): its distributions
+/// (`namespace` is its href, filtered here: a pull-through list has no namespace filter), its pull-through distributions
+/// (database cascade), and for each distribution what `deleted_with` names. A row without `namespace` fails the read:
+/// counting 0 would let the confirm name less than Pulp deletes.
+pub async fn namespace_impact(c: &PulpClient, caps: &Capabilities, ns: &Value) -> Result<NamespaceImpact> {
+    let href = text(ns, "pulp_href");
+    let mut impact = NamespaceImpact::default();
+    for (kind, fields) in [(DistKind::Container, "name,namespace,repository"), (DistKind::PullThrough, "name,namespace")] {
+        if !caps.has_endpoint(kind.collection()) {
+            continue;
+        }
+        let all: Vec<Value> = c.list_all(&c.api(kind.collection()), &[("fields", fields.into())], 100_000).await?;
+        for d in all {
+            let Some(owner) = d.get("namespace") else {
+                return Err(PulpError::Decode(format!("distribution {} has no namespace field", text(&d, "name"))));
+            };
+            if *owner != href {
+                continue;
+            }
+            match kind {
+                DistKind::PullThrough => impact.pull_through.push(text(&d, "name")),
+                DistKind::Container => {
+                    impact.distributions.push(text(&d, "name"));
+                    let gone = deleted_with(c, caps, &d).await?;
+                    impact.repositories.extend(gone.filter(|g| !impact.repositories.iter().any(|r| r.href == g.href)));
+                }
+            }
+        }
+    }
+    Ok(impact)
 }
 
 /// Href of a `Sync` repository. Only `Repo::parse` makes one.

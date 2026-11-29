@@ -146,7 +146,8 @@ impl ContainerScreen {
             // Pulp makes a push repository on the first push and removes it with its distribution.
             C::Repos(RepoKind::Push) => vec![Versions, Content, Edit, ObjectRoles, Inspect],
             C::Remotes(_) | C::Distributions(_) => vec![Create, Edit, Delete, ObjectRoles, Inspect],
-            C::Namespaces => vec![ObjectRoles, Inspect],
+            // Pulp has no PATCH for a namespace.
+            C::Namespaces => vec![Create, Delete, ObjectRoles, Inspect],
             C::Content { .. } => vec![Inspect],
         }
     }
@@ -383,7 +384,7 @@ mod tests {
         }
         use ContainerScreen as C;
         assert_eq!(C::Repos(RepoKind::Push).actions(), [Act::Versions, Act::Content, Act::Edit, Act::ObjectRoles, Act::Inspect]);
-        assert_eq!(C::Namespaces.actions(), [Act::ObjectRoles, Act::Inspect]);
+        assert_eq!(C::Namespaces.actions(), [Act::Create, Act::Delete, Act::ObjectRoles, Act::Inspect]);
         assert_eq!(C::Content { version: PUSH_V.into(), kind: ContentKind::Blob }.actions(), [Act::Inspect]);
     }
 
