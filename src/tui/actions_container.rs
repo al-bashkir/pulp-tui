@@ -26,6 +26,8 @@ pub fn run(app: &mut App, screen: ContainerScreen, act: Act, item: Value) {
             None => app.error("repository has no versions"),
         },
         (ContainerScreen::Repos(RepoKind::Sync), Act::Sync) => repo_sync(app, item),
+        (ContainerScreen::Repos(_), Act::Sign) => sign(app, item),
+        (ContainerScreen::Repos(RepoKind::Push), Act::RemoveSignatures) => remove_signatures(app, item),
         (ContainerScreen::Repos(_), Act::SyncHistory) => sync_history(app, s(&item, "pulp_href"), s(&item, "name")),
         (ContainerScreen::Repos(RepoKind::Sync), Act::CopyContent) => copy_content(app, item),
         (ContainerScreen::Repos(kind), act) => repo_action(app, kind, act, item),
@@ -156,6 +158,76 @@ fn remove_image(app: &mut App, version: String, digest: String) {
         let (label, what) = (format!("remove image {digest:.19}"), format!("removed image {digest:.19}"));
         let a = container::PushAction::RemoveImage { digest };
         new_version(app, version, label, what, move |c| async move { Ok(container::send_push(&c, &push, &a).await?) })
+    });
+}
+
+/// The Sign form of repository `item`. A job first counts the distributions of the repository: with exactly one, Pulp
+/// signs for its base path and refuses `future_base_path`; with any other count Pulp needs it.
+fn sign(app: &mut App, item: Value) {
+    let (href, name) = (s(&item, "pulp_href"), s(&item, "name"));
+    let Some(repo) = container::Repo::parse(&href) else { return };
+    let endpoint = repo.kind().endpoint("sign/");
+    if caps(app).is_some_and(|c| !c.has_operation(&endpoint, "post")) {
+        return app.error(format!("not supported by this server: container sign ({endpoint})"));
+    }
+    let has_service = item["manifest_signing_service"].is_string();
+    app.job(format!("read the distributions of {name}"), move |ctx| async move {
+        let q = [("repository", href), ("fields", "base_path".into()), ("limit", "1".into())];
+        let page: Page<Value> = ctx.client.list(&ctx.client.api(DistKind::Container.collection()), &q).await?;
+        let one = (page.count == 1).then(|| page.results.first().map(|d| s(d, "base_path"))).flatten();
+        ap(move |app| {
+            app.form(sign_form(&name, has_service, one.as_deref()), move |app, f| {
+                let tags = f.get("tags").split(',').map(str::trim).filter(|t| !t.is_empty()).map(String::from).collect();
+                let service = f.opt("service").map(String::from);
+                let a = container::Action::Sign(container::Sign {
+                    service,
+                    future_base_path: f.opt("future_base_path").map(String::from),
+                    tags,
+                });
+                let repo = repo.clone();
+                submit(app, format!("sign {name}"), move |c| async move { Ok(container::send(&c, &repo, &a).await?) });
+                Ok(())
+            })
+        })
+    });
+}
+
+/// `has_service`: the repository has a signing service already. `one`: the base path of its one distribution.
+fn sign_form(name: &str, has_service: bool, one: Option<&str>) -> Form {
+    let mut service = Field::pick("service", "Manifest signing service", Source::SigningServices);
+    service = if has_service { service.help("empty = the service of the repository") } else { service.required() };
+    let mut fields = vec![service, Field::text("tags", "Tags").help("comma-separated; empty = all tags")];
+    if one.is_none() {
+        let help = "the base path that the signatures are made for; Pulp needs it unless one distribution serves the repository";
+        fields.insert(1, Field::text("future_base_path", "Future base path").required().help(help));
+    }
+    let form = Form::new(format!("Sign images of {name}"), fields);
+    match one {
+        Some(path) => form.note(format!("Pulp signs for {path}, the base path of its one distribution.")),
+        None => form,
+    }
+}
+
+/// Remove the signatures of one key from a push repository, in a new version of its latest version.
+fn remove_signatures(app: &mut App, item: Value) {
+    let Some(latest) = item["latest_version_href"].as_str().map(String::from) else { return app.error("repository has no versions") };
+    let form = Form::new(
+        "Remove signatures",
+        vec![Field::text("key_id", "Key id").required().help("the key that made them (see the key_id column of the signatures)")],
+    );
+    app.form(form, move |app, f| {
+        let key_id = f.get("key_id").to_string();
+        let head = {
+            let key_id = key_id.clone();
+            move |repo: &str| vec![format!("Remove the signatures of key {key_id} from {repo} in a new version.")]
+        };
+        let (label, what) = (format!("remove signatures of {key_id}"), format!("removed the signatures of {key_id}"));
+        let (version, a) = (latest.clone(), container::PushAction::RemoveSignatures { key_id });
+        confirm_on_latest(app, latest.clone(), "Remove signatures".into(), head, false, move |app, repo| {
+            let container::Repo::Push(push) = repo else { return app.error("remove signatures needs a push repository") };
+            new_version(app, version, label, what, move |c| async move { Ok(container::send_push(&c, &push, &a).await?) })
+        });
+        Ok(())
     });
 }
 
@@ -1056,7 +1128,10 @@ mod tests {
     #[test]
     fn push_repositories_are_edited_never_created_or_deleted() {
         let acts = |k| ContainerScreen::Repos(k).actions();
-        assert_eq!(acts(RepoKind::Push), [Act::Versions, Act::Content, Act::Edit, Act::ObjectRoles, Act::Inspect]);
+        assert_eq!(
+            acts(RepoKind::Push),
+            [Act::Versions, Act::Content, Act::Sign, Act::RemoveSignatures, Act::Edit, Act::ObjectRoles, Act::Inspect]
+        );
         assert_eq!(
             acts(RepoKind::Sync),
             [
@@ -1065,6 +1140,7 @@ mod tests {
                 Act::Sync,
                 Act::SyncHistory,
                 Act::CopyContent,
+                Act::Sign,
                 Act::Create,
                 Act::Edit,
                 Act::Delete,
@@ -1910,5 +1986,95 @@ mod tests {
         }
         assert_eq!(submit(&mut app, &form), Err("unknown media type text/bogus: Pulp takes application/a, application/b".to_string()));
         assert!(bodies(&server, "POST", &format!("{dst}copy_manifests/")).await.is_empty());
+    }
+
+    const SERVICE: &str = "/pulp/api/v3/signing-services/0190/";
+
+    /// An app on the repositories screen `kind`; the server lists `serving` distributions of the repository `repo`.
+    async fn on_repos(kind: RepoKind, repo: &str, serving: serde_json::Value) -> (wiremock::MockServer, crate::tui::app::App, Rx) {
+        let server = wiremock::MockServer::start().await;
+        get(&server, &format!("{API}distributions/container/container/"), serving).await;
+        answer(&server, "POST", &format!("{repo}sign/"), 202, json!({ "task": format!("{API}tasks/1/") })).await;
+        let (mut app, rx) = connected(&server).await;
+        app.list.kind = repos(kind);
+        (server, app, rx)
+    }
+
+    #[tokio::test]
+    async fn sign_asks_for_the_future_base_path_only_when_pulp_needs_it() {
+        let repo = format!("{API}repositories/container/container/1/");
+        let row = json!({ "pulp_href": repo, "name": "web", "manifest_signing_service": null });
+        let one = page(json!([{ "pulp_href": "/d/1/", "base_path": "ns/web" }]));
+        let (server, mut app, mut rx) = on_repos(RepoKind::Sync, &repo, one).await;
+        actions::run(&mut app, Act::Sign, row.clone());
+        settle(&mut app, &mut rx).await;
+        let Some(Modal::Form { mut form, mut submit }) = app.modal.take() else { panic!("no form") };
+        assert!(form.fields.iter().all(|f| f.key != "future_base_path"));
+        assert_eq!(form.notes, ["Pulp signs for ns/web, the base path of its one distribution."]);
+        assert_eq!(form.validate(), Err("Manifest signing service is required".into()));
+        set(&mut form, "service", SERVICE);
+        assert_eq!(form.validate(), Ok(()));
+        submit(&mut app, &form).unwrap();
+        settle(&mut app, &mut rx).await;
+        assert_eq!(bodies(&server, "POST", &format!("{repo}sign/")).await, [json!({ "manifest_signing_service": SERVICE })]);
+
+        // Two distributions (or none): Pulp wants the path.
+        let two = page(json!([{ "pulp_href": "/d/1/", "base_path": "ns/web" }, { "pulp_href": "/d/2/", "base_path": "ns/web2" }]));
+        let (server, mut app, mut rx) = on_repos(RepoKind::Sync, &repo, two).await;
+        actions::run(&mut app, Act::Sign, row);
+        settle(&mut app, &mut rx).await;
+        let Some(Modal::Form { mut form, mut submit }) = app.modal.take() else { panic!("no form") };
+        assert!(form.notes.is_empty());
+        set(&mut form, "service", SERVICE);
+        assert_eq!(form.validate(), Err("Future base path is required".into()));
+        set(&mut form, "future_base_path", "ns/web");
+        assert_eq!(form.validate(), Ok(()));
+        submit(&mut app, &form).unwrap();
+        settle(&mut app, &mut rx).await;
+        let want = json!({ "manifest_signing_service": SERVICE, "future_base_path": "ns/web" });
+        assert_eq!(bodies(&server, "POST", &format!("{repo}sign/")).await, [want]);
+    }
+
+    #[tokio::test]
+    async fn sign_needs_no_service_when_the_repository_has_one_and_sends_the_tags() {
+        let repo = format!("{API}repositories/container/container-push/1/");
+        let row = json!({ "pulp_href": repo, "name": "p", "manifest_signing_service": SERVICE });
+        let one = page(json!([{ "pulp_href": "/d/1/", "base_path": "ns/p" }]));
+        let (server, mut app, mut rx) = on_repos(RepoKind::Push, &repo, one).await;
+        actions::run(&mut app, Act::Sign, row);
+        settle(&mut app, &mut rx).await;
+        fill_and_submit(&mut app, &[("tags", "1, latest")]);
+        settle(&mut app, &mut rx).await;
+        assert_eq!(bodies(&server, "POST", &format!("{repo}sign/")).await, [json!({ "tags_list": ["1", "latest"] })]);
+    }
+
+    #[test]
+    fn remove_signatures_is_offered_on_push_repositories_only() {
+        use crate::tui::kinds_container::ContainerScreen as C;
+        assert!(C::Repos(RepoKind::Push).actions().contains(&Act::RemoveSignatures));
+        assert!(!C::Repos(RepoKind::Sync).actions().contains(&Act::RemoveSignatures));
+        assert!(C::Repos(RepoKind::Sync).actions().contains(&Act::Sign));
+        assert!(C::Repos(RepoKind::Push).actions().contains(&Act::Sign));
+    }
+
+    #[tokio::test]
+    async fn remove_signatures_confirms_the_key_and_sends_it() {
+        let repo = format!("{API}repositories/container/container-push/1/");
+        let (server, mut app, mut rx) = on_repos(RepoKind::Push, &repo, page(json!([]))).await;
+        answer(&server, "POST", &format!("{repo}remove_signatures/"), 202, json!({ "task": format!("{API}tasks/1/") })).await;
+        let latest = format!("{repo}versions/2/");
+        get(&server, &repo, json!({ "pulp_href": repo, "name": "ns/p", "latest_version_href": latest })).await;
+        let done =
+            json!({ "pulp_href": format!("{API}tasks/1/"), "state": "completed", "created_resources": [format!("{repo}versions/3/")] });
+        get(&server, &format!("{API}tasks/1/"), done).await;
+        actions::run(&mut app, Act::RemoveSignatures, json!({ "pulp_href": repo, "name": "ns/p", "latest_version_href": latest }));
+        fill_and_submit(&mut app, &[("key_id", "0xABCD")]);
+        settle(&mut app, &mut rx).await;
+        let Some(Modal::Confirm { lines, on_yes: Some(yes), .. }) = app.modal.take() else { panic!("no confirm") };
+        assert_eq!(lines, ["Remove the signatures of key 0xABCD from ns/p in a new version."]);
+        assert!(bodies(&server, "POST", &format!("{repo}remove_signatures/")).await.is_empty(), "nothing is sent before a yes");
+        yes(&mut app);
+        settle(&mut app, &mut rx).await;
+        assert_eq!(bodies(&server, "POST", &format!("{repo}remove_signatures/")).await, [json!({ "signed_with_key_id": "0xABCD" })]);
     }
 }

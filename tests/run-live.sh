@@ -30,6 +30,7 @@ for s in $scenarios; do
   [ "$s" = deb ] && $ENV deb-signing-up pulp1
   [ "$s" = repos ] && $ENV rpm-signing-up pulp1
   [ "$s" = container ] && $ENV container-image
+  [ "$s" = container ] && $ENV container-signing-up pulp1
   real=; [ "$s" = real ] && real=1
   echo "== live scenario: $s"
   PULP_TUI_LIVE=1 PULP_TUI_REAL=$real cargo test --test "live_$s" -- --test-threads=1

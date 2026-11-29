@@ -658,3 +658,70 @@ async fn copy_remove_and_add_through_the_tui() {
     let ns = row(&app, "name", &prefix).unwrap_or_else(|| panic!("no namespace {prefix}: {:?}", app.list.items));
     cleanup(&c, &[ns["pulp_href"].as_str().unwrap(), &dst]).await;
 }
+
+/// The manifest signatures (`content/container/signatures/`) of the latest version of repository `repo`.
+async fn signatures(c: &PulpClient, repo: &str) -> Vec<Value> {
+    let q = [("repository_version", latest(c, repo).await)];
+    c.list_all(&c.api(ContentKind::Signature.content_type().path), &q, 10_000).await.unwrap()
+}
+
+/// Sign the image of a pushed repository with the test service (`pulp-env.sh container-signing-up`), then, on a push
+/// repository, remove the signatures of their key, all through the TUI. The sign form has no `future_base_path`: one
+/// distribution serves the repository, so Pulp signs for its base path.
+#[tokio::test]
+async fn sign_through_the_tui() {
+    if !live_enabled() {
+        return;
+    }
+    let c = client();
+    let (mut app, mut rx) = app().await;
+    let caps = app.conn.as_ref().unwrap().caps.clone();
+    if !caps.supports(Feature::Container) || !caps.has_operation(&RepoKind::Sync.endpoint("sign/"), "post") {
+        eprintln!("skipping: the server has no container sign/");
+        return;
+    }
+    let services: Page<Value> = c.list(&c.api("signing-services/"), &[("name", "pulp-tui-container-test".to_string())]).await.unwrap();
+    let Some(service) = services.results.first().map(|s| s["pulp_href"].as_str().unwrap().to_string()) else {
+        eprintln!(
+            "skipping: no signing service pulp-tui-container-test (tests/env/pulp-env.sh container-signing-up pulp1; it needs skopeo)"
+        );
+        return;
+    };
+    let prefix = unique("it-ctr-sign");
+    let path = format!("{prefix}/s");
+    push(PULP1, 1, &path, "1");
+    let repo = pushed(&c, &path).await["repository"].as_str().unwrap().to_string();
+    let kind = RepoKind::from_href(&repo).unwrap_or_else(|| panic!("not a container repository: {repo}"));
+    assert!(signatures(&c, &repo).await.is_empty(), "a new push has no signature");
+
+    open_list(&mut app, &mut rx, Kind::Container(ContainerScreen::Repos(kind)), &path).await;
+    let r = row(&app, "name", &path).unwrap_or_else(|| panic!("no repository {path}: {:?}", app.list.items));
+    run(&mut app, Act::Sign, r);
+    settle(&mut app, &mut rx).await;
+    assert!(!form_has(&app, "future_base_path"), "one distribution serves the repository");
+    assert!(form_has(&app, "service"));
+    fill(&mut app, &[("service", &service)]);
+    settle_tasks(&mut app, &mut rx).await;
+    let signed = signatures(&c, &repo).await;
+    assert!(!signed.is_empty(), "the latest version has a signature: {:?}", texts(&app));
+
+    if kind == RepoKind::Push {
+        let key_id = signed[0]["key_id"].as_str().unwrap().to_string();
+        open_list(&mut app, &mut rx, Kind::Container(ContainerScreen::Repos(kind)), &path).await;
+        let r = row(&app, "name", &path).unwrap_or_else(|| panic!("no repository {path}: {:?}", app.list.items));
+        assert!(app.available_actions(&r).contains(&Act::RemoveSignatures));
+        run(&mut app, Act::RemoveSignatures, r);
+        fill(&mut app, &[("key_id", &key_id)]);
+        settle(&mut app, &mut rx).await;
+        let (lines, typed) = yes(&mut app);
+        assert_eq!((typed, lines.len()), (None, 1), "{lines:?}");
+        settle_tasks(&mut app, &mut rx).await;
+        assert_eq!(signatures(&c, &repo).await.len(), 0, "no signature of key {key_id} is left");
+    } else {
+        eprintln!("skipping remove signatures: podman push made a container repository, not a push repository ({repo})");
+    }
+
+    open_list(&mut app, &mut rx, Kind::Container(ContainerScreen::Namespaces), &prefix).await;
+    let ns = row(&app, "name", &prefix).unwrap_or_else(|| panic!("no namespace {prefix}: {:?}", app.list.items));
+    cleanup(&c, &[ns["pulp_href"].as_str().unwrap()]).await;
+}

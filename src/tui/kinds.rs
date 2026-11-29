@@ -272,6 +272,10 @@ pub enum Act {
     Untag,
     /// Container push repository: a manifest and what only it uses, in a new version (`remove_image/`).
     RemoveImage,
+    /// Container: sign the images of a repository with a manifest signing service (`sign/`).
+    Sign,
+    /// Container push repository: remove the signatures of one key in a new version (`remove_signatures/`).
+    RemoveSignatures,
     /// Container: set or unset a label of one content unit (`set_label/`, `unset_label/`).
     Labels,
     /// In no `actions()` list: offered on Connect and save; here so that `mutates` classifies them.
@@ -301,11 +305,11 @@ impl Act {
             Rollback => 'b',
             CopyUrl => 'y',
             Verify | Scan => 'V',
-            CancelTask | RemoveImage => 'X',
+            CancelTask | RemoveImage | RemoveSignatures => 'X',
             DismissTasks => 'z',
             WatchTask => 'W',
             TestProfile | Tag => 'T',
-            StoreSecret => 'K',
+            StoreSecret | Sign => 'K',
             ExportCv | Export => 'E',
             ImportCv | Import => 'I',
             ExportRepos => 'X',
@@ -401,6 +405,8 @@ impl Act {
             Tag => "Tag this manifest (new version)",
             Untag => "Remove this tag (new version)",
             RemoveImage => "Remove this image (new version)",
+            Sign => "Sign images (signing service)",
+            RemoveSignatures => "Remove the signatures of one key (new version)",
             Labels => "Set or unset a label",
             MigrateDb => "Migrate database",
             CopyDb => "Copy Content View data",

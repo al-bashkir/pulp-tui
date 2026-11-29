@@ -381,6 +381,18 @@ pub enum Action {
     Untag {
         tag: String,
     },
+    Sign(Sign),
+}
+
+/// A sign request: only the options that are set go to Pulp.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sign {
+    /// Href of the manifest signing service; None = the one of the repository.
+    pub service: Option<String>,
+    /// The base path that the signatures are made for; Pulp refuses it when exactly one distribution serves the repository.
+    pub future_base_path: Option<String>,
+    /// Empty = all tags.
+    pub tags: Vec<String>,
 }
 
 impl Action {
@@ -388,6 +400,19 @@ impl Action {
         match self {
             Action::Tag { tag, digest } => ("tag/", json!({ "tag": tag, "digest": digest })),
             Action::Untag { tag } => ("untag/", json!({ "tag": tag })),
+            Action::Sign(s) => {
+                let mut body = json!({});
+                if let Some(v) = &s.service {
+                    body["manifest_signing_service"] = v.as_str().into();
+                }
+                if let Some(v) = &s.future_base_path {
+                    body["future_base_path"] = v.as_str().into();
+                }
+                if !s.tags.is_empty() {
+                    body["tags_list"] = s.tags.clone().into();
+                }
+                ("sign/", body)
+            }
         }
     }
 }
@@ -397,12 +422,15 @@ impl Action {
 pub enum PushAction {
     /// The manifest, its tags and signatures, and the blobs and manifests that nothing else in the version uses.
     RemoveImage { digest: String },
+    /// The signatures that `key_id` made, in a new version.
+    RemoveSignatures { key_id: String },
 }
 
 impl PushAction {
     pub fn request(&self) -> (&'static str, Value) {
         match self {
             PushAction::RemoveImage { digest } => ("remove_image/", json!({ "digest": digest })),
+            PushAction::RemoveSignatures { key_id } => ("remove_signatures/", json!({ "signed_with_key_id": key_id })),
         }
     }
 }
@@ -610,6 +638,27 @@ mod tests {
                     "media_types": ["application/vnd.oci.image.manifest.v1+json"]
                 })
             )
+        );
+    }
+
+    #[test]
+    fn sign_and_remove_signatures_requests() {
+        let sign = |service: Option<&str>, future_base_path: Option<&str>, tags: &[&str]| {
+            Action::Sign(Sign {
+                service: service.map(Into::into),
+                future_base_path: future_base_path.map(Into::into),
+                tags: tags.iter().map(|t| t.to_string()).collect(),
+            })
+        };
+        assert_eq!(sign(None, None, &[]).request(), ("sign/", json!({})));
+        assert_eq!(
+            sign(Some("/s/1/"), Some("ns/web"), &["1", "latest"]).request(),
+            ("sign/", json!({ "manifest_signing_service": "/s/1/", "future_base_path": "ns/web", "tags_list": ["1", "latest"] }))
+        );
+        assert_eq!(sign(Some("/s/1/"), None, &[]).request(), ("sign/", json!({ "manifest_signing_service": "/s/1/" })));
+        assert_eq!(
+            PushAction::RemoveSignatures { key_id: "0xAB".into() }.request(),
+            ("remove_signatures/", json!({ "signed_with_key_id": "0xAB" }))
         );
     }
 }
