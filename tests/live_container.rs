@@ -725,3 +725,91 @@ async fn sign_through_the_tui() {
     let ns = row(&app, "name", &prefix).unwrap_or_else(|| panic!("no namespace {prefix}: {:?}", app.list.items));
     cleanup(&c, &[ns["pulp_href"].as_str().unwrap()]).await;
 }
+
+/// A container repository in a Pulp exporter through the TUI: the repository picker lists it, and an export of its
+/// latest version completes with a TOC file.
+#[tokio::test]
+async fn a_container_repository_is_exported_with_a_pulp_exporter() {
+    if !live_enabled() {
+        return;
+    }
+    let c = client();
+    let (mut app, mut rx) = app().await;
+    if !app.conn.as_ref().unwrap().caps.supports(Feature::Container) {
+        eprintln!("skipping: the server has no pulp_container plugin");
+        return;
+    }
+    let prefix = unique("it-ctr-exp");
+    let path = format!("{prefix}/e");
+    push(PULP1, 1, &path, "1");
+    let repo = pushed(&c, &path).await["repository"].as_str().unwrap().to_string();
+
+    open_list(&mut app, &mut rx, Kind::PulpExporters, &prefix).await;
+    run(&mut app, Act::Create, Value::Null);
+    load_choices(&mut app, &mut rx, "repositories").await;
+    let Some(Modal::Form { form, .. }) = &app.modal else { panic!("no form: {:?}", texts(&app)) };
+    let options = form.fields.iter().find(|f| f.key == "repositories").and_then(|f| f.options.clone()).unwrap_or_default();
+    assert!(options.iter().any(|o| o.value == repo && o.label == path), "the picker lists {path}: {options:?}");
+    let dir = format!("/var/lib/pulp/exports/{prefix}");
+    fill(&mut app, &[("name", &prefix), ("path", &dir), ("repositories", &repo)]);
+    settle(&mut app, &mut rx).await;
+    let exporter = row(&app, "name", &prefix).unwrap_or_else(|| panic!("no exporter {prefix}: {:?}", texts(&app)));
+    let exporter_href = exporter["pulp_href"].as_str().unwrap().to_string();
+
+    run(&mut app, Act::Export, exporter);
+    settle(&mut app, &mut rx).await; // the repositories and the last export are read before the form
+    fill(&mut app, &[]);
+    settle(&mut app, &mut rx).await;
+    let Some(Modal::Text { title, lines, .. }) = app.modal.take() else { panic!("no export result: {:?}", texts(&app)) };
+    assert_eq!(title, format!("Export of {prefix}"), "{lines:?}");
+    let exports: Page<Value> = c.list(&format!("{exporter_href}exports/"), &[]).await.unwrap();
+    let toc = exports.results.first().unwrap_or_else(|| panic!("no export: {lines:?}"))["toc_info"]["file"].as_str().unwrap().to_string();
+    assert_eq!(lines[0], format!("TOC: {toc}"));
+    assert!(toc.starts_with(&format!("{dir}/")), "{toc}");
+
+    cleanup(&c, &[&exporter_href]).await;
+    drop_namespace(&c, &prefix).await;
+}
+
+/// Pulp-native replication copies a container distribution from pulp2 to pulp1: the distribution and the tag of its
+/// repository arrive. The replicated remote has no credentials, so the downstream sync pulls from pulp2 anonymously.
+#[tokio::test]
+async fn native_replication_copies_container_distributions() {
+    if !live_enabled() {
+        return;
+    }
+    let (dst, up) = (client(), upstream_client());
+    let (mut app, mut rx) = app().await;
+    let caps = app.conn.as_ref().unwrap().caps.clone();
+    if !caps.supports(Feature::Container) || !caps.supports(Feature::NativeReplication) {
+        eprintln!("skipping: the server has no pulp_container plugin or no native replication");
+        return;
+    }
+    let prefix = unique("it-ctr-rep");
+    let path = format!("{prefix}/rep");
+    push(PULP2, 1, &path, "1");
+    let upstream_href = upstream_pulp(&dst, &caps, &prefix).await;
+
+    app.list.kind = Kind::UpstreamPulps;
+    let item: Value = dst.get(&upstream_href, &[]).await.unwrap();
+    run(&mut app, Act::Replicate, item);
+    yes(&mut app);
+    settle(&mut app, &mut rx).await;
+    let Some(Modal::Text { title, lines, .. }) = app.modal.take() else { panic!("no result: {:?}", texts(&app)) };
+    assert_eq!(title, format!("Replication of {prefix}"), "{lines:?}");
+
+    let d = pushed(&dst, &path).await;
+    // Pulp replicates a distribution that serves one repository version (or, on older servers, follows the repository).
+    let version = match (d["repository_version"].as_str(), d["repository"].as_str()) {
+        (Some(v), _) => v.to_string(),
+        (None, Some(r)) => latest(&dst, r).await,
+        _ => panic!("distribution {path} serves nothing: {d}"),
+    };
+    let tags: Vec<Value> = dst.list_all(&dst.api("content/container/tags/"), &[("repository_version", version)], 100).await.unwrap();
+    let names: Vec<&str> = tags.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert_eq!(names, ["1"], "the replicated repository has the tag");
+
+    cleanup(&dst, &[&upstream_href]).await;
+    drop_namespace(&dst, &prefix).await;
+    drop_namespace(&up, &prefix).await;
+}

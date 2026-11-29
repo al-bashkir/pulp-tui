@@ -3151,6 +3151,20 @@ mod tests {
         assert_eq!(f.fields.iter().map(|x| x.key.as_str()).collect::<Vec<_>>(), ["repo", "number", "what"]);
     }
 
+    /// The filesystem export knows publications of RPM, File and Deb only: a container repository is refused at submit.
+    #[tokio::test]
+    async fn filesystem_export_refuses_a_container_repository() {
+        use crate::tui::kinds::Act;
+        let server = MockServer::start().await;
+        let (mut app, _rx) = connected(&server, Arc::new(crate::store::Store::open_in_memory().await.unwrap())).await;
+        app.list.kind = Kind::FsExporters;
+        let item = json!({ "pulp_href": FS, "name": "web", "path": "/var/lib/pulp/exports/web", "method": "write" });
+        let (mut f, mut submit) = open_form(&mut app, Act::Export, item);
+        set(&mut f, "repo", "/pulp/api/v3/repositories/container/container-push/1/");
+        assert_eq!(submit(&mut app, &f), Err("pick an RPM, File or Deb repository".to_string()));
+        assert!(app.jobs.is_empty(), "nothing is sent");
+    }
+
     const IMP: &str = "/pulp/api/v3/importers/core/pulp/1/";
 
     /// `GET repositories/?name=` answers each of `names` with one repository, and `gone` with none.

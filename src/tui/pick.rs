@@ -11,6 +11,8 @@ use serde_json::Value;
 
 const CAP: usize = 20_000;
 const NAME_HREF: &str = "name,pulp_href";
+/// A Content View snapshot is marked by its label, so the exporter picker reads the labels too.
+const EXPORT_FIELDS: &str = "name,pulp_href,pulp_labels";
 
 /// One collection to list: path, `fields` query, label field, value field, note.
 type Spec = (&'static str, &'static str, &'static str, &'static str, &'static str);
@@ -49,7 +51,10 @@ fn plugin_specs(caps: &Capabilities, source: &Source) -> Option<Vec<Spec>> {
     Some(match source {
         Source::Repos(Some(t)) => vec![(t.repositories(), NAME_HREF, "name", "name", "")],
         Source::Repos(None) => repos(NAME_HREF),
-        Source::ExportRepos => repos("name,pulp_href,pulp_labels"),
+        Source::ExportRepos => {
+            let container = container_specs(caps, ContainerPick::Repos).into_iter().map(|s| (s.0, EXPORT_FIELDS, s.2, s.3, s.4));
+            repos(EXPORT_FIELDS).into_iter().chain(container).collect()
+        }
         Source::Remotes(t) => vec![(t.remotes(), NAME_HREF, "name", "name", "")],
         Source::SyncRemotes(t) => sync_remotes(caps, *t).into_iter().map(|(path, note)| (path, NAME_HREF, "name", "name", note)).collect(),
         Source::Distributions(t) => vec![(t.distributions(), NAME_HREF, "name", "name", "")],
@@ -141,7 +146,7 @@ async fn role_objects(ctx: &Ctx, role: &str) -> anyhow::Result<Vec<PickItem>> {
 }
 
 /// Known models: app label, model name (in permission codenames), collection.
-const MODELS: [(&str, &str, &str); 13] = [
+const MODELS: [(&str, &str, &str); 20] = [
     ("rpm", "rpmrepository", "repositories/rpm/rpm/"),
     ("rpm", "rpmremote", "remotes/rpm/rpm/"),
     ("rpm", "rpmdistribution", "distributions/rpm/rpm/"),
@@ -154,6 +159,13 @@ const MODELS: [(&str, &str, &str); 13] = [
     ("deb", "aptremote", "remotes/deb/apt/"),
     ("deb", "aptdistribution", "distributions/deb/apt/"),
     ("deb", "aptpublication", "publications/deb/apt/"),
+    ("container", "containerrepository", "repositories/container/container/"),
+    ("container", "containerpushrepository", "repositories/container/container-push/"),
+    ("container", "containerremote", "remotes/container/container/"),
+    ("container", "containerpullthroughremote", "remotes/container/pull-through/"),
+    ("container", "containerdistribution", "distributions/container/container/"),
+    ("container", "containerpullthroughdistribution", "distributions/container/pull-through/"),
+    ("container", "containernamespace", "pulp_container/namespaces/"),
     ("core", "group", "groups/"),
 ];
 
@@ -199,6 +211,42 @@ mod tests {
         assert!(plugin_specs(&caps, &Source::Repos(None)).unwrap().is_empty(), "no container repository reaches the Content View picker");
         let none = Capabilities::default();
         assert!([P::Repos, P::Remotes(RemoteKind::Container), P::Distributions].into_iter().all(|p| container_specs(&none, p).is_empty()));
+    }
+
+    #[test]
+    fn export_lists_container_repositories_and_the_content_view_picker_does_not() {
+        let mut caps = Capabilities::default();
+        caps.versions.insert("rpm".into(), "3.0".into());
+        caps.versions.insert("container".into(), "2.30.1".into());
+        let paths = |s: &Source| plugin_specs(&caps, s).unwrap().into_iter().map(|x| (x.0, x.4)).collect::<Vec<_>>();
+        let export = paths(&Source::ExportRepos);
+        assert!(export.contains(&("repositories/container/container/", "container")), "{export:?}");
+        assert!(export.contains(&("repositories/container/container-push/", "container push")), "{export:?}");
+        assert!(export.contains(&("repositories/rpm/rpm/", "rpm")), "{export:?}");
+        let fields: Vec<&str> = plugin_specs(&caps, &Source::ExportRepos).unwrap().into_iter().map(|x| x.1).collect();
+        assert!(fields.iter().all(|f| *f == "name,pulp_href,pulp_labels"), "{fields:?}");
+        assert!(paths(&Source::Repos(None)).iter().all(|(p, _)| !p.starts_with("repositories/container/")));
+    }
+
+    #[test]
+    fn container_roles_resolve_to_their_collections() {
+        let p = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let one = |codename: &str| role_collection(&p(&[codename]));
+        assert_eq!(
+            role_collection(&p(&["container.view_containerrepository", "container.sync_containerrepository"])),
+            Some("repositories/container/container/")
+        );
+        assert_eq!(one("container.view_containerpushrepository"), Some("repositories/container/container-push/"));
+        assert_eq!(one("container.view_containerremote"), Some("remotes/container/container/"));
+        assert_eq!(one("container.view_containerpullthroughremote"), Some("remotes/container/pull-through/"));
+        assert_eq!(one("container.view_containerdistribution"), Some("distributions/container/container/"));
+        assert_eq!(one("container.view_containerpullthroughdistribution"), Some("distributions/container/pull-through/"));
+        assert_eq!(one("container.view_containernamespace"), Some("pulp_container/namespaces/"));
+        assert_eq!(
+            role_collection(&p(&["container.view_containernamespace", "container.namespace_view_containerdistribution"])),
+            None,
+            "mixed: type the href"
+        );
     }
 
     #[test]
