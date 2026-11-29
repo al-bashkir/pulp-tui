@@ -2504,10 +2504,13 @@ pub(super) fn remote_policies(caps: Option<&Capabilities>, schema: &str) -> Vec<
 pub(super) fn remote_fields(v: &Value, url_help: &str, policies: Vec<String>) -> Vec<Field> {
     let edit = !v.is_null();
     let write_only = if edit { WRITE_ONLY } else { "" };
+    // A new remote starts with `immediate`; a type that takes other policies only (pull-through) with its first.
+    let start =
+        if edit { s(v, "policy") } else { policies.iter().find(|p| *p == "immediate").or(policies.first()).cloned().unwrap_or_default() };
     vec![
         Field::text("name", "Name").required().value(s(v, "name")),
         Field::text("url", "URL").required().value(s(v, "url")).help(url_help),
-        Field::new("policy", "Download policy", FieldKind::Choice(policies)).value(if edit { s(v, "policy") } else { "immediate".into() }),
+        Field::new("policy", "Download policy", FieldKind::Choice(policies)).value(start),
         Field::new("tls_validation", "Validate TLS", FieldKind::Bool).value(if v["tls_validation"] == false { "false" } else { "true" }),
         Field::text("ca_cert", "CA cert (PEM file path)").help(write_only),
         Field::text("client_cert", "Client cert (PEM file path)").help(write_only),

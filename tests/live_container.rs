@@ -5,13 +5,14 @@ mod common;
 
 use common::*;
 use pulp_tui::pulp::client::Page;
-use pulp_tui::pulp::container::{ContentKind, DistKind, RepoKind};
+use pulp_tui::pulp::container::{ContentKind, DistKind, RemoteKind, RepoKind};
 use pulp_tui::pulp::{Feature, PulpClient};
 use pulp_tui::tui::actions::run;
-use pulp_tui::tui::app::{Modal, Screen};
+use pulp_tui::tui::app::{App, Modal, Msg, Screen};
 use pulp_tui::tui::kinds::{Act, Kind};
 use pulp_tui::tui::kinds_container::ContainerScreen;
 use serde_json::Value;
+use tokio::sync::mpsc::UnboundedReceiver;
 
 /// The registry port of pulp1 (`pulp-env.sh`).
 const PULP1: u16 = 8080;
@@ -88,4 +89,62 @@ async fn a_pushed_image_shows_on_the_container_screens() {
 
     // The namespace goes with its distributions and the repository of the push.
     cleanup(&c, &[ns["pulp_href"].as_str().unwrap()]).await;
+}
+
+/// Create, edit and delete the remote `name` of `kind` through the TUI. `extra` fills the fields of the create form.
+async fn remote_round_trip(
+    app: &mut App,
+    rx: &mut UnboundedReceiver<Msg>,
+    c: &PulpClient,
+    kind: RemoteKind,
+    name: &str,
+    extra: &[(&str, &str)],
+) {
+    let screen = Kind::Container(ContainerScreen::Remotes(kind));
+    open_list(app, rx, screen, name).await;
+    run(app, Act::Create, Value::Null);
+    // Servers before pulp_container 2.28 have `include_tags` where newer ones have `includes`.
+    let includes = if form_has(app, "includes") { "includes" } else { "include_tags" };
+    fill(app, &[&[("name", name), ("url", &upstream_from_downstream()), (includes, "1")], extra].concat());
+    settle_tasks(app, rx).await;
+    open_list(app, rx, app.list.kind.clone(), name).await;
+    let r = row(app, "name", name).unwrap_or_else(|| panic!("no remote {name}: {:?} {:?}", app.list.items, texts(app)));
+    let href = r["pulp_href"].as_str().unwrap().to_string();
+    let read = async || c.get::<Value>(&href, &[]).await.unwrap()[includes].clone();
+    assert_eq!(read().await, serde_json::json!(["1"]));
+
+    run(app, Act::Edit, r.clone());
+    fill(app, &[(includes, "1, 2")]);
+    settle_tasks(app, rx).await;
+    assert_eq!(read().await, serde_json::json!(["1", "2"]));
+
+    run(app, Act::Delete, r);
+    settle(app, rx).await;
+    let (lines, typed) = yes(app);
+    assert_eq!(typed.as_deref(), Some(name), "{lines:?}");
+    assert!(lines[0].starts_with(&format!("Delete remote {name}.")), "{lines:?}");
+    settle_tasks(app, rx).await;
+    open_list(app, rx, app.list.kind.clone(), name).await;
+    assert_eq!(row(app, "name", name), None, "the remote is gone");
+}
+
+#[tokio::test]
+async fn container_remotes_through_the_tui() {
+    if !live_enabled() {
+        return;
+    }
+    let c = client();
+    let (mut app, mut rx) = app().await;
+    if !app.conn.as_ref().unwrap().caps.supports(Feature::Container) {
+        eprintln!("skipping: the server has no pulp_container plugin");
+        return;
+    }
+    let prefix = unique("it-ctr-remote");
+    remote_round_trip(&mut app, &mut rx, &c, RemoteKind::Container, &format!("{prefix}-c"), &[("upstream_name", &format!("{prefix}/up"))])
+        .await;
+    if app.conn.as_ref().unwrap().caps.has_endpoint(RemoteKind::PullThrough.collection()) {
+        remote_round_trip(&mut app, &mut rx, &c, RemoteKind::PullThrough, &format!("{prefix}-p"), &[]).await;
+    } else {
+        eprintln!("skipping the pull-through remote: the server has no {}", RemoteKind::PullThrough.collection());
+    }
 }

@@ -206,6 +206,18 @@ mod tests {
         assert!(["upstream_name", "includes", "excludes", "sigstore", "total_timeout"].iter().all(|k| container.contains(&k.to_string())));
     }
 
+    #[test]
+    fn a_new_pull_through_remote_starts_with_a_policy_that_the_server_takes() {
+        use super::remote_form_fields;
+        // Pulp takes only `on_demand` for a pull-through remote (its own policy enum).
+        let mut caps = Capabilities::default();
+        caps.refs.insert(("container.ContainerPullThroughRemote".into(), "policy".into()), "Policy7e0Enum".into());
+        caps.enums.insert("Policy7e0Enum".into(), vec!["on_demand".into()]);
+        let policy = |k, caps| remote_form_fields(k, caps, &json!(null)).into_iter().find(|f| f.key == "policy").unwrap().value;
+        assert_eq!(policy(RemoteKind::PullThrough, Some(&caps)), "on_demand");
+        assert_eq!(policy(RemoteKind::Container, None), "immediate", "the default of a remote that takes all three");
+    }
+
     #[tokio::test]
     async fn old_servers_filter_tags_with_include_tags() {
         let server = wiremock::MockServer::start().await;
