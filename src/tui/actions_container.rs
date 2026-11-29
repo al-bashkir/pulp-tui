@@ -1552,6 +1552,34 @@ mod tests {
         assert_eq!(bodies(&server, "POST", &format!("{repo}tag/")).await, [json!({ "tag": "v2", "digest": DIGEST })]);
     }
 
+    /// With retain_repo_versions = 1 and no distribution on the current version, the new version makes Pulp delete the
+    /// current one: the confirm of an untag or a tag names that and needs the typed repository name.
+    #[tokio::test]
+    async fn a_new_version_that_deletes_the_current_one_needs_the_typed_repository_name() {
+        use crate::tui::app::{ListState, Screen};
+        let server = wiremock::MockServer::start().await;
+        let repo = format!("{API}repositories/container/container/1/");
+        let v = |n: u32| format!("{repo}versions/{n}/");
+        let r = json!({ "pulp_href": repo, "name": "ns/web", "latest_version_href": v(2), "retain_repo_versions": 1 });
+        get(&server, &repo, r).await;
+        get(&server, &format!("{API}distributions/container/container/"), page(json!([]))).await;
+        let (mut app, mut rx) = connected(&server).await;
+        let k = Kind::Container(ContainerScreen::Content { version: v(2), kind: ContentKind::Tag });
+        (app.screen, app.list) = (Screen::List(k.clone()), ListState::new(k));
+        actions::run(&mut app, Act::Untag, json!({ "pulp_href": "/t/1/", "name": "1" }));
+        settle(&mut app, &mut rx).await;
+        let Some(Modal::Confirm { lines, typed, .. }) = app.modal.take() else { panic!("no confirm") };
+        assert_eq!(
+            lines,
+            [
+                "Remove tag 1 from ns/web in a new version; the manifest stays.",
+                "WARNING: retain_repo_versions = 1 and no distribution serves the current version of ns/web: Pulp deletes it after the new version.",
+                "The content that leaves the new version then stays only in older versions that distributions serve; orphan cleanup deletes content that no version has."
+            ]
+        );
+        assert_eq!(typed.as_deref(), Some("ns/web"));
+    }
+
     #[tokio::test]
     async fn remove_image_needs_the_typed_repository_name() {
         let repo = format!("{API}repositories/container/container-push/1/");
