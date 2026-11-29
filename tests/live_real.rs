@@ -8,8 +8,9 @@ mod common;
 use common::*;
 use pulp_tui::cv::CvService;
 use pulp_tui::filters::parse_rules;
+use pulp_tui::pulp::container::{self, DistKind, RemoteKind, RepoKind};
 use pulp_tui::pulp::ops::{self, no_progress};
-use pulp_tui::pulp::{PulpClient, RepoType, deb, rpm};
+use pulp_tui::pulp::{Feature, PulpClient, RepoType, deb, rpm};
 use pulp_tui::store::{CvRepo, Store};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -230,4 +231,45 @@ async fn rocky9_appstream_page_cost() {
     let all = all.unwrap();
     eprintln!("{name}: rpm::packages_in: {} packages in {secs:.1} s", all.len());
     assert!(all.len() > 4_000, "{} packages", all.len());
+}
+
+/// A small public image from quay.io: sync, then pull it through a distribution of pulp1.
+#[tokio::test]
+async fn container_sync_of_a_small_public_image() {
+    if !real_enabled() {
+        return;
+    }
+    let c = client();
+    let (app, _rx) = app().await;
+    let caps = app.conn.as_ref().unwrap().caps.clone();
+    if !caps.supports(Feature::Container) || !caps.has_operation(&RepoKind::Sync.endpoint("sync/"), "post") {
+        eprintln!("skipping: the server has no container sync");
+        return;
+    }
+    let name = unique("real-ctr");
+    // Servers before pulp_container 2.28 have `include_tags` where newer ones have `includes`.
+    let includes = if caps.has_field(RemoteKind::Container.schema(), "includes") { "includes" } else { "include_tags" };
+    let remote =
+        json!({ "name": name, "url": "https://quay.io", "upstream_name": "podman/hello", includes: ["latest"], "policy": "immediate" });
+    let remote = create(&c, RemoteKind::Container.collection(), remote, "/remotes/").await;
+    let repo = create(&c, RepoKind::Sync.collection(), json!({ "name": name, "remote": remote }), "/repositories/").await;
+    let Some(container::Repo::Sync(sync)) = container::Repo::parse(&repo) else { panic!("not a sync repository: {repo}") };
+
+    let started = Instant::now();
+    let m = container::send_sync(&c, &sync, &container::SyncAction::Sync { remote: None, mirror: false, signed_only: None }).await.unwrap();
+    ops::settle(&c, m, &no_progress).await.unwrap();
+    eprintln!("{name}: synced quay.io/podman/hello in {:.0} s", started.elapsed().as_secs_f64());
+    assert_eq!(tag_names(&c, &repo).await, ["latest"]);
+
+    let path = format!("{name}/hello");
+    let body = json!({ "name": path, "base_path": path, "repository": repo });
+    let dist = create(&c, DistKind::Container.collection(), body, "/distributions/").await;
+    let password = env_or("PULP_TUI_TEST_PASSWORD", "password");
+    let out = std::process::Command::new("skopeo")
+        .args(["inspect", "--tls-verify=false", "--creds", &format!("admin:{password}")])
+        .arg(format!("docker://127.0.0.1:8080/{path}:latest"))
+        .output()
+        .expect("skopeo runs");
+    cleanup(&c, &[&dist, &repo, &remote]).await;
+    assert!(out.status.success(), "skopeo inspect failed ({}): {}", out.status, String::from_utf8_lossy(&out.stderr));
 }

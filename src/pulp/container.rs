@@ -3,10 +3,10 @@
 //! distribution kinds, so it does not fit the one-collection-per-type shape of `RepoType`.
 
 use super::Capabilities;
-use super::client::{Page, PulpClient, PulpError, Result};
+use super::client::{Mutation, Page, PulpClient, PulpError, Result};
 use super::models::{ContentType, Distribution, text};
 use super::ops::repo_of_version;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// Key of the plugin in the status `versions` list.
 pub const COMPONENT: &str = "container";
@@ -301,6 +301,36 @@ impl PushRepo {
     }
 }
 
+/// A request to a sync repository that runs a task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncAction {
+    /// `remote`: its href, None = the default remote of the repository. `signed_only`: None = the server default.
+    Sync { remote: Option<String>, mirror: bool, signed_only: Option<bool> },
+}
+
+impl SyncAction {
+    /// The path after the repository href, and the JSON body: only the options that are set.
+    pub fn request(&self) -> (&'static str, Value) {
+        match self {
+            SyncAction::Sync { remote, mirror, signed_only } => {
+                let mut body = json!({ "mirror": mirror });
+                if let Some(r) = remote {
+                    body["remote"] = r.as_str().into();
+                }
+                if let Some(s) = signed_only {
+                    body["signed_only"] = (*s).into();
+                }
+                ("sync/", body)
+            }
+        }
+    }
+}
+
+pub async fn send_sync(c: &PulpClient, repo: &SyncRepo, a: &SyncAction) -> Result<Mutation> {
+    let (path, body) = a.request();
+    c.post(&format!("{}{path}", repo.href()), &body).await
+}
+
 /// A container repository whose kind is known: parse the href once, then match on the kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Repo {
@@ -436,5 +466,15 @@ mod tests {
         assert_eq!(key(ContentKind::Signature, json!({ "name": "sha256:ab@sig" })), "signature sha256:ab@sig");
         assert_eq!(CONTENT_TYPES.iter().map(|c| c.path).collect::<Vec<_>>(), ContentKind::ALL.map(|k| k.content_type().path));
         assert_eq!((ContentKind::Tag.next(), ContentKind::Signature.next()), (ContentKind::Manifest, ContentKind::Tag));
+    }
+
+    #[test]
+    fn sync_request_sends_mirror_and_only_the_set_options() {
+        let sync = |remote: Option<&str>, mirror, signed_only| SyncAction::Sync { remote: remote.map(Into::into), mirror, signed_only };
+        assert_eq!(
+            sync(Some("/r/"), true, Some(true)).request(),
+            ("sync/", json!({ "remote": "/r/", "mirror": true, "signed_only": true }))
+        );
+        assert_eq!(sync(None, false, None).request(), ("sync/", json!({ "mirror": false })));
     }
 }

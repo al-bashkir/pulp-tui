@@ -1680,7 +1680,7 @@ fn repo_delete(app: &mut App, t: RepoType, href: String, name: String) {
     });
 }
 
-fn sync_history(app: &mut App, href: String, name: String) {
+pub(super) fn sync_history(app: &mut App, href: String, name: String) {
     app.job(format!("sync history {name}"), move |ctx| async move {
         let c = &ctx.client;
         let q = [

@@ -1,8 +1,8 @@
 //! pulp_container actions: the container screens and the container rows of the Versions screen.
 
 use super::actions::{
-    ap, caps, guard_options, read_guard_names, remote_fields, remote_policies, repair, repo_body, retain_keep, retained_away, save_remote,
-    served_by, submit, tuning_fields, url_change_lines, version_compare, version_delete_dialog,
+    ap, caps, confirm_mirror, guard_options, read_guard_names, remote_fields, remote_policies, repair, repo_body, retain_keep,
+    retained_away, save_remote, served_by, submit, sync_history, tuning_fields, url_change_lines, version_compare, version_delete_dialog,
 };
 use super::app::{App, Ctx};
 use super::form::{Field, FieldKind, Form, Source, format_labels, parse_labels};
@@ -22,6 +22,8 @@ pub fn run(app: &mut App, screen: ContainerScreen, act: Act, item: Value) {
             Some(v) => open_tags(app, v.into()),
             None => app.error("repository has no versions"),
         },
+        (ContainerScreen::Repos(RepoKind::Sync), Act::Sync) => repo_sync(app, item),
+        (ContainerScreen::Repos(_), Act::SyncHistory) => sync_history(app, s(&item, "pulp_href"), s(&item, "name")),
         (ContainerScreen::Repos(kind), act) => repo_action(app, kind, act, item),
         (ContainerScreen::Remotes(kind), act) => remote_action(app, kind, act, item),
         (ContainerScreen::Distributions(kind), act) => dist_action(app, kind, act, item),
@@ -223,6 +225,50 @@ fn repo_action(app: &mut App, kind: RepoKind, act: Act, item: Value) {
         }),
         _ => {}
     }
+}
+
+/// Form of a sync: the remote (empty = the default remote), the policy and, when the server has it, `signed_only`.
+fn sync_form(caps: Option<&Capabilities>, name: &str) -> Form {
+    let remote = Source::Container(ContainerPick::Remotes(RemoteKind::Container));
+    let mut fields = vec![
+        Field::pick("remote", "Remote", remote).help("empty = the repository's default remote"),
+        Field::new("policy", "Sync policy", FieldKind::Choice(vec!["additive".into(), "mirror".into()])),
+    ];
+    if caps.is_none_or(|c| c.has_field("ContainerRepositorySyncURL", "signed_only")) {
+        let help = "on = sync only the manifests that have a signature";
+        fields.push(Field::new("signed_only", "Signed only", FieldKind::Bool).value("false").help(help));
+    }
+    Form::new(format!("Sync {name}"), fields)
+}
+
+/// Sync a container repository. A mirror sync asks first (`confirm_mirror`); without a picked remote the repository
+/// needs a default remote.
+fn repo_sync(app: &mut App, item: Value) {
+    let (href, name) = (s(&item, "pulp_href"), s(&item, "name"));
+    let Some(container::Repo::Sync(repo)) = container::Repo::parse(&href) else { return };
+    let endpoint = RepoKind::Sync.endpoint("sync/");
+    if caps(app).is_some_and(|c| !c.has_operation(&endpoint, "post")) {
+        return app.error(format!("not supported by this server: container sync ({endpoint})"));
+    }
+    let has_default = item["remote"].is_string();
+    app.form(sync_form(caps(app).as_deref(), &name), move |app, f| {
+        let remote = f.opt("remote").map(str::to_string);
+        if remote.is_none() && !has_default {
+            return Err(format!("{name} has no default remote: pick a remote, or set the default remote with Edit"));
+        }
+        let policy = f.get("policy").to_string();
+        let action = container::SyncAction::Sync {
+            remote,
+            mirror: policy == "mirror",
+            signed_only: f.changed("signed_only").then(|| f.bool("signed_only")),
+        };
+        let (repos, label, repo) = (vec![href.clone()], format!("sync {name} ({policy})"), repo.clone());
+        let go = move |app: &mut App| {
+            submit(app, label, move |c| async move { Ok(container::send_sync(&c, &repo, &action).await?) });
+        };
+        confirm_mirror(app, &policy, repos, None, go);
+        Ok(())
+    });
 }
 
 /// Run `go` at once, or after the typed name when the new retention `keep` of repository `href` makes Pulp delete
@@ -745,7 +791,7 @@ mod tests {
         assert_eq!(acts(RepoKind::Push), [Act::Versions, Act::Content, Act::Edit, Act::ObjectRoles, Act::Inspect]);
         assert_eq!(
             acts(RepoKind::Sync),
-            [Act::Versions, Act::Content, Act::Create, Act::Edit, Act::Delete, Act::ObjectRoles, Act::Inspect]
+            [Act::Versions, Act::Content, Act::Sync, Act::SyncHistory, Act::Create, Act::Edit, Act::Delete, Act::ObjectRoles, Act::Inspect]
         );
     }
 
@@ -1245,5 +1291,66 @@ mod tests {
         let mut caps = Capabilities::default();
         caps.schemas.insert("container.ContainerNamespace".into(), ["name"].map(String::from).into());
         assert_eq!(keys(Some(&caps)), [("name".to_string(), true)], "a server without pulp_labels has no labels field");
+    }
+
+    /// The sync form of the repository `row`, open in a screen of sync repositories.
+    async fn sync_form(server: &wiremock::MockServer, row: serde_json::Value) -> (crate::tui::app::App, Rx) {
+        let (mut app, rx) = connected(server).await;
+        app.list.kind = repos(RepoKind::Sync);
+        actions::run(&mut app, Act::Sync, row);
+        (app, rx)
+    }
+
+    type Rx = tokio::sync::mpsc::UnboundedReceiver<crate::tui::app::Msg>;
+
+    #[tokio::test]
+    async fn mirror_sync_of_a_retain_1_container_repository_needs_the_typed_name() {
+        let server = wiremock::MockServer::start().await;
+        let r = format!("{API}repositories/container/container/1/");
+        let (remote, sync) = (format!("{API}remotes/container/container/1/"), format!("{r}sync/"));
+        let row = json!({ "pulp_href": r, "name": "web", "remote": remote, "retain_repo_versions": 1, "latest_version_href": format!("{r}versions/3/") });
+        get(&server, &r, row.clone()).await;
+        get(&server, &format!("{API}distributions/container/container/"), page(json!([]))).await;
+        answer(&server, "POST", &sync, 202, json!({ "task": format!("{API}tasks/1/") })).await;
+        let (mut app, mut rx) = sync_form(&server, row).await;
+        fill_and_submit(&mut app, &[("policy", "mirror"), ("signed_only", "true")]);
+        settle(&mut app, &mut rx).await;
+        let Some(Modal::Confirm { lines, typed, on_yes: Some(yes), .. }) = app.modal.take() else { panic!("no confirm") };
+        assert_eq!(typed.as_deref(), Some("web"));
+        let warn = "WARNING: retain_repo_versions = 1 and no distribution serves the current version of web: Pulp deletes it after the new version.";
+        assert!(lines.iter().any(|l| l == warn), "{lines:?}");
+        assert!(bodies(&server, "POST", &sync).await.is_empty(), "nothing is sent before a yes");
+        yes(&mut app);
+        settle(&mut app, &mut rx).await;
+        assert_eq!(
+            bodies(&server, "POST", &sync).await,
+            [json!({ "mirror": true, "signed_only": true })],
+            "the default remote is not sent"
+        );
+    }
+
+    #[tokio::test]
+    async fn additive_container_sync_sends_the_picked_remote_without_a_confirm() {
+        let server = wiremock::MockServer::start().await;
+        let r = format!("{API}repositories/container/container/1/");
+        let sync = format!("{r}sync/");
+        answer(&server, "POST", &sync, 202, json!({ "task": format!("{API}tasks/1/") })).await;
+        let (mut app, mut rx) = sync_form(&server, json!({ "pulp_href": r, "name": "web" })).await;
+        fill_and_submit(&mut app, &[("remote", "/r/9/")]);
+        settle(&mut app, &mut rx).await;
+        assert!(!matches!(app.modal, Some(Modal::Confirm { .. })));
+        assert_eq!(bodies(&server, "POST", &sync).await, [json!({ "remote": "/r/9/", "mirror": false })]);
+    }
+
+    #[tokio::test]
+    async fn container_sync_without_any_remote_is_refused_in_the_form() {
+        let server = wiremock::MockServer::start().await;
+        let r = format!("{API}repositories/container/container/1/");
+        let (mut app, _rx) = sync_form(&server, json!({ "pulp_href": r, "name": "web", "remote": null })).await;
+        let Some(Modal::Form { form, mut submit }) = app.modal.take() else { panic!("no form") };
+        assert_eq!(
+            submit(&mut app, &form),
+            Err("web has no default remote: pick a remote, or set the default remote with Edit".to_string())
+        );
     }
 }

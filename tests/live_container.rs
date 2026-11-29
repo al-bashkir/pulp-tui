@@ -430,3 +430,73 @@ async fn container_versions_compare_repair_and_delete_through_the_tui() {
     let ns = row(&app, "name", &prefix).unwrap_or_else(|| panic!("no namespace {prefix}: {:?}", app.list.items));
     cleanup(&c, &[ns["pulp_href"].as_str().unwrap()]).await;
 }
+
+/// The registry port of pulp2 (`pulp-env.sh`).
+const PULP2: u16 = 8081;
+
+/// The namespace of `prefix` on `c`, removed with its distributions (best effort).
+async fn drop_namespace(c: &PulpClient, prefix: &str) {
+    let page: Page<Value> = c.list(&c.api(container::NAMESPACES), &[("name", prefix.to_string())]).await.unwrap();
+    if let Some(ns) = page.results.first() {
+        cleanup(c, &[ns["pulp_href"].as_str().unwrap()]).await;
+    }
+}
+
+/// Sync from the registry of pulp2 through the TUI: a remote and a repository made through the forms, an additive
+/// sync, then a mirror sync (with its confirm) after a second push upstream.
+#[tokio::test]
+async fn container_sync_from_the_pulp2_registry_through_the_tui() {
+    if !live_enabled() {
+        return;
+    }
+    let (c, up) = (client(), upstream_client());
+    let (mut app, mut rx) = app().await;
+    let caps = app.conn.as_ref().unwrap().caps.clone();
+    if !caps.supports(Feature::Container) || !caps.has_operation(&RepoKind::Sync.endpoint("sync/"), "post") {
+        eprintln!("skipping: the server has no container sync");
+        return;
+    }
+    let prefix = unique("it-ctr-sync");
+    let upstream_path = format!("{prefix}/up");
+    push(PULP2, 1, &upstream_path, "1");
+
+    let name = format!("{prefix}-s");
+    let password = std::env::var("PULP_TUI_TEST_PASSWORD").unwrap_or_else(|_| "password".into());
+    open_list(&mut app, &mut rx, Kind::Container(ContainerScreen::Remotes(RemoteKind::Container)), &name).await;
+    run(&mut app, Act::Create, Value::Null);
+    let values = [("name", name.as_str()), ("url", &upstream_from_downstream()), ("upstream_name", &upstream_path)];
+    fill(&mut app, &[&values[..], &[("username", "admin"), ("password", &password)]].concat());
+    settle_tasks(&mut app, &mut rx).await;
+    let remotes = app.list.kind.clone();
+    open_list(&mut app, &mut rx, remotes, &name).await;
+    let remote = row(&app, "name", &name).unwrap_or_else(|| panic!("no remote {name}: {:?}", texts(&app)))["pulp_href"].clone();
+
+    let screen = Kind::Container(ContainerScreen::Repos(RepoKind::Sync));
+    open_list(&mut app, &mut rx, screen.clone(), &name).await;
+    run(&mut app, Act::Create, Value::Null);
+    fill(&mut app, &[("name", &name), ("remote", remote.as_str().unwrap())]);
+    settle_tasks(&mut app, &mut rx).await;
+    let sync = async |app: &mut App, rx: &mut UnboundedReceiver<Msg>, policy: &str| {
+        open_list(app, rx, screen.clone(), &name).await;
+        let r = row(app, "name", &name).unwrap_or_else(|| panic!("no repository {name}: {:?}", texts(app)));
+        run(app, Act::Sync, r.clone());
+        fill(app, &[("policy", policy)]);
+        settle(app, rx).await;
+        if policy == "mirror" {
+            let (lines, typed) = yes(app);
+            assert_eq!(typed, None, "retention is unset, so the mirror needs no typed name: {lines:?}");
+            assert_eq!(lines[0], "Mirror sync makes the NEW repository version match the upstream exactly:", "{lines:?}");
+        }
+        settle_tasks(app, rx).await;
+        r["pulp_href"].as_str().unwrap().to_string()
+    };
+
+    let repo = sync(&mut app, &mut rx, "additive").await;
+    assert_eq!(tag_names(&c, &repo).await, ["1"]);
+    push(PULP2, 2, &upstream_path, "2");
+    sync(&mut app, &mut rx, "mirror").await;
+    assert_eq!(tag_names(&c, &repo).await, ["1", "2"]);
+
+    cleanup(&c, &[&repo, remote.as_str().unwrap()]).await;
+    drop_namespace(&up, &prefix).await;
+}

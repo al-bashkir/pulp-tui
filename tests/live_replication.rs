@@ -69,19 +69,6 @@ async fn downstream_has(c: &PulpClient, dist_name: &str, nevra: &str) -> bool {
     ops::content_keys(c, RepoType::Rpm, Some(&version)).await.unwrap().contains(nevra)
 }
 
-/// An Upstream Pulp on pulp1 for the pulp2 distributions named `prefix*`, policy `nodelete` where the server has it.
-async fn upstream_pulp(dst: &PulpClient, caps: &Capabilities, prefix: &str) -> String {
-    let mut body = json!({
-        "name": prefix, "base_url": upstream_from_downstream(), "api_root": "pulp/",
-        "username": "admin", "password": std::env::var("PULP_TUI_TEST_PASSWORD").unwrap_or_else(|_| "password".into()),
-        "q_select": format!("name__startswith=\"{prefix}\""),
-    });
-    if caps.supports(Feature::ReplicationPolicy) {
-        body["policy"] = "nodelete".into();
-    }
-    ops::create(dst, &dst.api("upstream-pulps/"), &body, "/upstream-pulps/", &no_progress).await.unwrap()
-}
-
 /// A canceled replication, started from the TUI, ends (its Task Center row becomes final) and is never reported
 /// as completed: the result view says CANCELED.
 #[tokio::test]
