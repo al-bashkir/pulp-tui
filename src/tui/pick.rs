@@ -42,18 +42,12 @@ pub async fn load_options(ctx: &Ctx, source: &Source, role: &str) -> anyhow::Res
 
 /// The collections of a source of plugin objects; None for another source.
 fn plugin_specs(caps: &Capabilities, source: &Source) -> Option<Vec<Spec>> {
-    // A server may lack one of the plugins: list only what it has installed (status, which needs no OpenAPI) and
-    // what its API offers.
-    let repos = |fields| {
-        let present = RepoType::ALL.into_iter().filter(|t| caps.supports(t.feature()) && caps.has_endpoint(t.repositories()));
-        present.map(|t| (t.repositories(), fields, "name", "pulp_href", t.component())).collect()
-    };
     Some(match source {
         Source::Repos(Some(t)) => vec![(t.repositories(), NAME_HREF, "name", "name", "")],
-        Source::Repos(None) => repos(NAME_HREF),
+        Source::Repos(None) => repo_specs(caps, NAME_HREF),
         Source::ExportRepos => {
             let container = container_specs(caps, ContainerPick::Repos).into_iter().map(|s| (s.0, EXPORT_FIELDS, s.2, s.3, s.4));
-            repos(EXPORT_FIELDS).into_iter().chain(container).collect()
+            repo_specs(caps, EXPORT_FIELDS).into_iter().chain(container).collect()
         }
         Source::Remotes(t) => vec![(t.remotes(), NAME_HREF, "name", "name", "")],
         Source::SyncRemotes(t) => sync_remotes(caps, *t).into_iter().map(|(path, note)| (path, NAME_HREF, "name", "name", note)).collect(),
@@ -61,6 +55,13 @@ fn plugin_specs(caps: &Capabilities, source: &Source) -> Option<Vec<Spec>> {
         Source::Container(p) => container_specs(caps, *p),
         _ => return None,
     })
+}
+
+/// The repository collections of the RPM, File and Deb plugins. A server may lack one of the plugins: list only what it
+/// has installed (status, which needs no OpenAPI) and what its API offers.
+fn repo_specs(caps: &Capabilities, fields: &'static str) -> Vec<Spec> {
+    let present = RepoType::ALL.into_iter().filter(|t| caps.supports(t.feature()) && caps.has_endpoint(t.repositories()));
+    present.map(|t| (t.repositories(), fields, "name", "pulp_href", t.component())).collect()
 }
 
 /// The collections of a container picker, when the server has the plugin and the endpoint.

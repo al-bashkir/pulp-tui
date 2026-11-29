@@ -18,23 +18,35 @@ use serde_json::{Value, json};
 use std::future::Future;
 
 pub fn run(app: &mut App, screen: ContainerScreen, act: Act, item: Value) {
-    match (screen, act) {
+    match screen {
+        ContainerScreen::Repos(kind) => repo_action(app, kind, act, item),
+        ContainerScreen::Remotes(kind) => remote_action(app, kind, act, item),
+        ContainerScreen::Distributions(kind) => dist_action(app, kind, act, item),
+        ContainerScreen::Namespaces => namespace_action(app, act, item),
+        ContainerScreen::Content { version, kind } => content_action(app, version, kind, act, item),
+    }
+}
+
+/// An action on a container repository: the screen's own, else the create, edit or delete.
+fn repo_action(app: &mut App, kind: RepoKind, act: Act, item: Value) {
+    match (kind, act) {
         // `app.last_repo` stays: it names RPM, File and Deb repositories only.
-        (ContainerScreen::Repos(_), Act::Versions) => app.push(Kind::Versions(Some((s(&item, "pulp_href"), s(&item, "name"))))),
-        (ContainerScreen::Repos(_), Act::Content) => match item["latest_version_href"].as_str() {
-            Some(v) => open_tags(app, v.into()),
-            None => app.error("repository has no versions"),
-        },
-        (ContainerScreen::Repos(RepoKind::Sync), Act::Sync) => repo_sync(app, item),
-        (ContainerScreen::Repos(_), Act::Sign) => sign(app, item),
-        (ContainerScreen::Repos(RepoKind::Push), Act::RemoveSignatures) => remove_signatures(app, item),
-        (ContainerScreen::Repos(_), Act::SyncHistory) => sync_history(app, s(&item, "pulp_href"), s(&item, "name")),
-        (ContainerScreen::Repos(RepoKind::Sync), Act::CopyContent) => copy_content(app, item),
-        (ContainerScreen::Repos(kind), act) => repo_action(app, kind, act, item),
-        (ContainerScreen::Remotes(kind), act) => remote_action(app, kind, act, item),
-        (ContainerScreen::Distributions(kind), act) => dist_action(app, kind, act, item),
-        (ContainerScreen::Namespaces, act) => namespace_action(app, act, item),
-        (ContainerScreen::Content { version, kind }, act) => content_action(app, version, kind, act, item),
+        (_, Act::Versions) => app.push(Kind::Versions(Some((s(&item, "pulp_href"), s(&item, "name"))))),
+        (_, Act::Content) => open_content(app, &item),
+        (RepoKind::Sync, Act::Sync) => repo_sync(app, item),
+        (_, Act::Sign) => sign(app, item),
+        (RepoKind::Push, Act::RemoveSignatures) => remove_signatures(app, item),
+        (_, Act::SyncHistory) => sync_history(app, s(&item, "pulp_href"), s(&item, "name")),
+        (RepoKind::Sync, Act::CopyContent) => copy_content(app, item),
+        (_, act) => repo_change(app, kind, act, item),
+    }
+}
+
+/// The tags of the latest version of repository `item`.
+fn open_content(app: &mut App, item: &Value) {
+    match item["latest_version_href"].as_str() {
+        Some(v) => open_tags(app, v.into()),
+        None => app.error("repository has no versions"),
     }
 }
 
@@ -323,18 +335,27 @@ fn copy_content(app: &mut App, item: Value) {
     });
 }
 
+/// The source of the Copy form: the whole repository, or one version of it when `number` is filled.
+fn copy_from(f: &Form) -> Result<container::CopyFrom, String> {
+    let source = f.get("source");
+    match f.opt("number") {
+        None => Ok(container::CopyFrom::Repository(source.into())),
+        Some(n) => match n.parse::<u64>() {
+            Ok(n) => Ok(container::CopyFrom::Version(format!("{source}versions/{n}/"))),
+            Err(_) => Err("Source version: a version number, e.g. 3".into()),
+        },
+    }
+}
+
+/// The comma separated items of field `key`, trimmed, without the empty ones.
+fn comma_list(f: &Form, key: &str) -> Vec<String> {
+    f.get(key).split(',').map(str::trim).filter(|x| !x.is_empty()).map(String::from).collect()
+}
+
 /// The copy that the Copy form asks for. `types`: the media types that Pulp takes (None: not known, any goes).
 fn copy_action(f: &Form, types: Option<&[String]>) -> Result<container::SyncAction, String> {
-    let source = f.get("source");
-    let from = match f.opt("number") {
-        None => container::CopyFrom::Repository(source.into()),
-        Some(n) => match n.parse::<u64>() {
-            Ok(n) => container::CopyFrom::Version(format!("{source}versions/{n}/")),
-            Err(_) => return Err("Source version: a version number, e.g. 3".into()),
-        },
-    };
-    let list = |key| f.get(key).split(',').map(str::trim).filter(|x| !x.is_empty()).map(String::from).collect::<Vec<_>>();
-    let (names, digests, media_types) = (list("names"), list("digests"), list("media_types"));
+    let from = copy_from(f)?;
+    let (names, digests, media_types) = (comma_list(f, "names"), comma_list(f, "digests"), comma_list(f, "media_types"));
     if f.get("what") == "tags" {
         return match digests.is_empty() && media_types.is_empty() {
             true => Ok(container::SyncAction::CopyTags { names, from }),
@@ -537,35 +558,42 @@ fn repo_form(kind: RepoKind, caps: Option<&Capabilities>, item: Option<&Value>) 
 
 /// Create (sync repositories only), edit or delete of a container repository. A push repository is made by the first
 /// push and removed with its distribution: Pulp has no create or delete for it.
-fn repo_action(app: &mut App, kind: RepoKind, act: Act, item: Value) {
-    let (href, name) = (s(&item, "pulp_href"), s(&item, "name"));
+fn repo_change(app: &mut App, kind: RepoKind, act: Act, item: Value) {
     match (kind, act) {
-        (_, Act::Edit) | (RepoKind::Sync, Act::Create) => {
-            let edit = act == Act::Edit;
-            let form = repo_form(kind, caps(app).as_deref(), edit.then_some(&item));
-            app.form(form, move |app, f| {
-                let body = repo_body(f, edit)?;
-                let keep = if edit { retain_keep(&body, "retain_repo_versions") } else { None };
-                let (saved, label) = (href.clone(), format!("{} repository {}", if edit { "update" } else { "create" }, f.get("name")));
-                let go = move |app: &mut App| {
-                    submit(app, label, move |c| async move {
-                        Ok(if edit { c.patch(&saved, &body).await? } else { c.post(&c.api(kind.collection()), &body).await? })
-                    })
-                };
-                confirm_retain(app, href.clone(), name.clone(), keep, go);
-                Ok(())
-            });
-        }
-        (RepoKind::Sync, Act::Delete) => app.job(format!("impact of deleting {name}"), move |ctx| async move {
-            let lines = repo_delete_lines(&ctx, &href, &name).await?;
-            ap(move |app| {
-                app.confirm_danger(format!("Delete repository {name}"), lines, &name.clone(), move |app| {
-                    submit(app, format!("delete repository {name}"), move |c| async move { Ok(c.delete(&href).await?) })
-                })
-            })
-        }),
+        (_, Act::Edit) | (RepoKind::Sync, Act::Create) => repo_save(app, kind, act == Act::Edit, item),
+        (RepoKind::Sync, Act::Delete) => repo_delete(app, s(&item, "pulp_href"), s(&item, "name")),
         _ => {}
     }
+}
+
+/// The form of a create, or an edit of `item`; a retention that would delete versions asks the typed name first.
+fn repo_save(app: &mut App, kind: RepoKind, edit: bool, item: Value) {
+    let (href, name) = (s(&item, "pulp_href"), s(&item, "name"));
+    let form = repo_form(kind, caps(app).as_deref(), edit.then_some(&item));
+    app.form(form, move |app, f| {
+        let body = repo_body(f, edit)?;
+        let keep = if edit { retain_keep(&body, "retain_repo_versions") } else { None };
+        let (saved, label) = (href.clone(), format!("{} repository {}", if edit { "update" } else { "create" }, f.get("name")));
+        let go = move |app: &mut App| {
+            submit(app, label, move |c| async move {
+                Ok(if edit { c.patch(&saved, &body).await? } else { c.post(&c.api(kind.collection()), &body).await? })
+            })
+        };
+        confirm_retain(app, href.clone(), name.clone(), keep, go);
+        Ok(())
+    });
+}
+
+/// Delete of a sync repository after its impact and the typed name.
+fn repo_delete(app: &mut App, href: String, name: String) {
+    app.job(format!("impact of deleting {name}"), move |ctx| async move {
+        let lines = repo_delete_lines(&ctx, &href, &name).await?;
+        ap(move |app| {
+            app.confirm_danger(format!("Delete repository {name}"), lines, &name.clone(), move |app| {
+                submit(app, format!("delete repository {name}"), move |c| async move { Ok(c.delete(&href).await?) })
+            })
+        })
+    })
 }
 
 /// Form of a sync: the remote (empty = the default remote), the policy and, when the server has it, `signed_only`.
@@ -708,32 +736,8 @@ fn dist_form(kind: DistKind, caps: Option<&Capabilities>, item: Option<&Value>) 
         Field::text("base_path", "Base path").required().value(s(&v, "base_path")),
     ];
     match kind {
-        DistKind::Container => {
-            let mode = match (v["repository"].is_string(), v["repository_version"].is_string()) {
-                (false, true) => MODES[1],
-                (false, false) if item.is_some() => MODES[2],
-                _ => MODES[0],
-            };
-            fields.extend([
-                Field::new("mode", "Serve", FieldKind::Choice(MODES.map(String::from).to_vec())).value(mode),
-                Field::pick("repository", "Repository", Source::Container(ContainerPick::Repos))
-                    .help("required unless Serve = none; empty on edit = keep the binding"),
-                Field::new("number", "Version number", FieldKind::Number).help("one version: empty = latest version"),
-            ]);
-        }
-        DistKind::PullThrough => {
-            let remote =
-                Field::pick("remote", "Remote", Source::Container(ContainerPick::Remotes(RemoteKind::PullThrough))).value(s(&v, "remote"));
-            let made: Vec<&str> = v["distributions"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-            let mut made_field = Field::pick("distributions", "Distributions", Source::Container(ContainerPick::Distributions))
-                .multi()
-                .value(made.join("\n"))
-                .help("the distributions of its pulls; Pulp deletes them with it");
-            if !made.is_empty() {
-                made_field.shown = format!("{} selected", made.len());
-            }
-            fields.extend([if item.is_none() { remote.required() } else { remote }, made_field]);
-        }
+        DistKind::Container => fields.extend(binding_fields(&v, item.is_some())),
+        DistKind::PullThrough => fields.extend(pull_through_fields(&v, item.is_none())),
     }
     let flag = |k: &str, label: &str, help: &str| {
         Field::new(k, label, FieldKind::Bool).value(if v[k] == true { "true" } else { "false" }).help(help)
@@ -751,6 +755,35 @@ fn dist_form(kind: DistKind, caps: Option<&Capabilities>, item: Option<&Value>) 
     Form::new(title, fields)
 }
 
+/// The Serve, Repository and Version number fields of a container distribution `v` (`edit`: it exists).
+fn binding_fields(v: &Value, edit: bool) -> [Field; 3] {
+    let mode = match (v["repository"].is_string(), v["repository_version"].is_string()) {
+        (false, true) => MODES[1],
+        (false, false) if edit => MODES[2],
+        _ => MODES[0],
+    };
+    [
+        Field::new("mode", "Serve", FieldKind::Choice(MODES.map(String::from).to_vec())).value(mode),
+        Field::pick("repository", "Repository", Source::Container(ContainerPick::Repos))
+            .help("required unless Serve = none; empty on edit = keep the binding"),
+        Field::new("number", "Version number", FieldKind::Number).help("one version: empty = latest version"),
+    ]
+}
+
+/// The Remote and Distributions fields of a pull-through distribution `v`; the remote is `required` on create.
+fn pull_through_fields(v: &Value, required: bool) -> [Field; 2] {
+    let remote = Field::pick("remote", "Remote", Source::Container(ContainerPick::Remotes(RemoteKind::PullThrough))).value(s(v, "remote"));
+    let made: Vec<&str> = v["distributions"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let mut made_field = Field::pick("distributions", "Distributions", Source::Container(ContainerPick::Distributions))
+        .multi()
+        .value(made.join("\n"))
+        .help("the distributions of its pulls; Pulp deletes them with it");
+    if !made.is_empty() {
+        made_field.shown = format!("{} selected", made.len());
+    }
+    [if required { remote.required() } else { remote }, made_field]
+}
+
 /// The request body of a distribution form without the binding: on edit only what changed (an emptied field null); on
 /// create the filled fields and the flags that are on (off is Pulp's default).
 fn dist_body(f: &Form, edit: bool) -> Result<Value, String> {
@@ -761,31 +794,45 @@ fn dist_body(f: &Form, edit: bool) -> Result<Value, String> {
             "mode" | "repository" | "number" => {}
             "labels" if edit || !v.is_empty() => b["pulp_labels"] = parse_labels(v)?,
             "distributions" => b[k] = v.split('\n').filter(|x| !x.is_empty()).collect::<Vec<_>>().into(),
-            _ if fld.kind == FieldKind::Bool && (edit || v == "true") => b[k] = (v == "true").into(),
-            _ if fld.kind == FieldKind::Bool || v.is_empty() && !edit => {}
-            _ if v.is_empty() => b[k] = Value::Null,
-            "base_path" => b[k] = v.trim_matches('/').into(),
-            _ => b[k] = v.into(),
+            _ => put_plain(&mut b, fld, v, edit),
         }
     }
     Ok(b)
+}
+
+/// Put the text, flag or select field `fld` (value `v`) in the request body `b`.
+fn put_plain(b: &mut Value, fld: &Field, v: &str, edit: bool) {
+    let k = fld.key.as_str();
+    if fld.kind == FieldKind::Bool {
+        if edit || v == "true" {
+            b[k] = (v == "true").into();
+        }
+    } else if v.is_empty() {
+        if edit {
+            b[k] = Value::Null;
+        }
+    } else {
+        b[k] = if k == "base_path" { v.trim_matches('/') } else { v }.into();
+    }
 }
 
 /// What the container distribution form binds; `None`: the binding stays (an edit without a repository, or with an
 /// unchanged Serve = none). Pulp refuses one version of a push repository (HTTP 400): refused here before any request.
 fn dist_bind(f: &Form, edit: bool) -> Result<Option<Bind>, String> {
     let (mode, repo) = (f.get("mode"), f.opt("repository").map(str::to_string));
-    Ok(Some(match repo {
-        _ if mode == MODES[2] && edit && !f.changed("mode") => return Ok(None),
-        _ if mode == MODES[2] => Bind::Nothing,
-        None if edit => return Ok(None),
-        None => return Err("Repository is required unless Serve = none".into()),
-        Some(h) if mode == MODES[0] => Bind::Latest(h),
-        Some(h) if RepoKind::from_href(&h) == Some(RepoKind::Push) => {
-            return Err("Pulp does not serve one version of a push repository: choose Serve = repository (latest)".into());
-        }
-        Some(h) => Bind::Version(h, f.number("number")),
-    }))
+    if mode == MODES[2] {
+        return Ok((!edit || f.changed("mode")).then_some(Bind::Nothing));
+    }
+    let Some(h) = repo else {
+        return if edit { Ok(None) } else { Err("Repository is required unless Serve = none".into()) };
+    };
+    if mode == MODES[0] {
+        return Ok(Some(Bind::Latest(h)));
+    }
+    if RepoKind::from_href(&h) == Some(RepoKind::Push) {
+        return Err("Pulp does not serve one version of a push repository: choose Serve = repository (latest)".into());
+    }
+    Ok(Some(Bind::Version(h, f.number("number"))))
 }
 
 /// Set the binding fields of `bind` in the request body `b`: one of `repository` and `repository_version`, the other
@@ -821,24 +868,34 @@ fn dist_save(
         if let Some(bind) = &bind {
             set_binding(c, bind, &mut b).await?;
         }
-        let pulls = bind.is_some() || ["base_path", "content_guard", "private"].iter().any(|k| b.get(k).is_some());
         let confirm = match &current {
-            Some((href, name)) if pulls => Some((name.clone(), dist_edit_lines(c, kind, href, &b, bind.is_some(), guards).await?)),
+            Some((href, name)) if changes_pulls(&b, bind.is_some()) => {
+                Some((name.clone(), dist_edit_lines(c, kind, href, &b, bind.is_some(), guards).await?))
+            }
             _ => None,
         };
-        let go = move |app: &mut App| {
-            submit(app, label, move |c| async move {
-                Ok(match current {
-                    Some((href, _)) => c.patch(&href, &b).await?,
-                    None => c.post(&c.api(kind.collection()), &b).await?,
-                })
-            })
-        };
+        let go = move |app: &mut App| dist_submit(app, kind, current, b, label);
         ap(move |app| match confirm {
             Some((name, lines)) => app.confirm_danger(format!("Edit distribution {name}"), lines, &name.clone(), go),
             None => go(app),
         })
     });
+}
+
+/// Send the request body `b`: the patch of the distribution `current` (href, name), or the create of one.
+fn dist_submit(app: &mut App, kind: DistKind, current: Option<(String, String)>, b: Value, label: String) {
+    submit(app, label, move |c| async move {
+        Ok(match current {
+            Some((href, _)) => c.patch(&href, &b).await?,
+            None => c.post(&c.api(kind.collection()), &b).await?,
+        })
+    })
+}
+
+/// Whether the request body `b` changes what pulls get: a binding (`bound`), the base path, the content guard or the
+/// private flag.
+fn changes_pulls(b: &Value, bound: bool) -> bool {
+    bound || ["base_path", "content_guard", "private"].iter().any(|k| b.get(k).is_some())
 }
 
 /// What container distribution `d` (or the binding fields of a request body) serves.

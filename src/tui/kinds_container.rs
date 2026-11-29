@@ -122,20 +122,7 @@ impl ContainerScreen {
                 col("created", 7, |v| v["distributions"].as_array().map(|a| a.len().to_string()).unwrap_or_default()),
             ],
             C::Namespaces => vec![name(), col("created", 19, |v| ts(v, "pulp_created"))],
-            C::Content { kind: ContentKind::Tag, .. } => {
-                vec![name(), col("manifest", 13, |v| short(&s(v, "tagged_manifest"))), col("created", 19, |v| ts(v, "pulp_created"))]
-            }
-            C::Content { kind: ContentKind::Manifest, .. } => vec![
-                col("digest", 19, |v| s(v, "digest").chars().take(19).collect()),
-                col("media_type", 50, |v| s(v, "media_type")),
-                col("architecture", 12, |v| s(v, "architecture")),
-            ],
-            C::Content { kind: ContentKind::Blob, .. } => {
-                vec![col("digest", 71, |v| s(v, "digest")), col("created", 19, |v| ts(v, "pulp_created"))]
-            }
-            C::Content { kind: ContentKind::Signature, .. } => {
-                vec![col("name", 50, |v| s(v, "name")), col("key_id", 18, |v| s(v, "key_id")), col("type", 10, |v| s(v, "type"))]
-            }
+            C::Content { kind, .. } => content_columns(*kind),
         }
     }
 
@@ -150,23 +137,46 @@ impl ContainerScreen {
             C::Remotes(_) | C::Distributions(_) => vec![Create, Edit, Delete, ObjectRoles, Inspect],
             // Pulp has no PATCH for a namespace.
             C::Namespaces => vec![Create, Delete, ObjectRoles, Inspect],
-            C::Content { version, kind } => {
-                let kind_of_repo = RepoKind::from_href(version);
-                let mut acts = match kind {
-                    ContentKind::Tag => vec![Inspect, Untag, Labels],
-                    // Remove image: only a push repository has `remove_image/`.
-                    ContentKind::Manifest if kind_of_repo == Some(RepoKind::Push) => vec![Inspect, Tag, RemoveImage, Labels],
-                    ContentKind::Manifest => vec![Inspect, Tag, Labels],
-                    ContentKind::Blob | ContentKind::Signature => vec![Inspect, Labels],
-                };
-                // Only a sync repository has `add/` and `remove/`; blobs and signatures go with their manifests.
-                if kind_of_repo == Some(RepoKind::Sync) && matches!(kind, ContentKind::Tag | ContentKind::Manifest) {
-                    acts.extend([RemoveContent, AddToRepo]);
-                }
-                acts
-            }
+            C::Content { version, kind } => content_actions(version, *kind),
         }
     }
+}
+
+fn content_columns(kind: ContentKind) -> Vec<Col> {
+    match kind {
+        ContentKind::Tag => vec![
+            col("name", 28, |v| s(v, "name")),
+            col("manifest", 13, |v| short(&s(v, "tagged_manifest"))),
+            col("created", 19, |v| ts(v, "pulp_created")),
+        ],
+        ContentKind::Manifest => vec![
+            col("digest", 19, |v| s(v, "digest").chars().take(19).collect()),
+            col("media_type", 50, |v| s(v, "media_type")),
+            col("architecture", 12, |v| s(v, "architecture")),
+        ],
+        ContentKind::Blob => vec![col("digest", 71, |v| s(v, "digest")), col("created", 19, |v| ts(v, "pulp_created"))],
+        ContentKind::Signature => {
+            vec![col("name", 50, |v| s(v, "name")), col("key_id", 18, |v| s(v, "key_id")), col("type", 10, |v| s(v, "type"))]
+        }
+    }
+}
+
+/// The actions on the units of `kind` in the repository version `version`.
+fn content_actions(version: &str, kind: ContentKind) -> Vec<Act> {
+    use Act::*;
+    let repo = RepoKind::from_href(version);
+    let mut acts = match (kind, repo) {
+        (ContentKind::Tag, _) => vec![Inspect, Untag, Labels],
+        // Remove image: only a push repository has `remove_image/`.
+        (ContentKind::Manifest, Some(RepoKind::Push)) => vec![Inspect, Tag, RemoveImage, Labels],
+        (ContentKind::Manifest, _) => vec![Inspect, Tag, Labels],
+        (ContentKind::Blob | ContentKind::Signature, _) => vec![Inspect, Labels],
+    };
+    // Only a sync repository has `add/` and `remove/`; blobs and signatures go with their manifests.
+    if repo == Some(RepoKind::Sync) && matches!(kind, ContentKind::Tag | ContentKind::Manifest) {
+        acts.extend([RemoveContent, AddToRepo]);
+    }
+    acts
 }
 
 #[cfg(test)]
