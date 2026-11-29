@@ -802,7 +802,7 @@ fn binding_fields(v: &Value, edit: bool) -> [Field; 3] {
     [
         Field::new("mode", "Serve", FieldKind::Choice(MODES.map(String::from).to_vec())).value(mode),
         Field::pick("repository", "Repository", Source::Container(ContainerPick::Repos))
-            .help("required unless Serve = none; empty on edit = keep the binding"),
+            .help("required unless Serve = none; empty on edit = keep the binding (a change of Serve or number needs it)"),
         Field::new("number", "Version number", FieldKind::Number).help("one version: empty = latest version"),
     ]
 }
@@ -853,8 +853,9 @@ fn put_plain(b: &mut Value, fld: &Field, v: &str, edit: bool) {
     }
 }
 
-/// What the container distribution form binds; `None`: the binding stays (an edit without a repository, or with an
-/// unchanged Serve = none). Pulp refuses one version of a push repository (HTTP 400): refused here before any request.
+/// What the container distribution form binds; `None`: the binding stays (an edit without a repository that changes
+/// neither Serve nor the number, or with an unchanged Serve = none). Pulp refuses one version of a push repository (HTTP
+/// 400): refused here before any request, as is an edit that changes Serve or the number without a repository.
 fn dist_bind(f: &Form, edit: bool) -> Result<Option<Bind>, String> {
     let (mode, repo) = (f.get("mode"), f.opt("repository").map(str::to_string));
     // A new distribution starts at the latest version, so Serve = none was chosen; an edit that starts at none and leaves
@@ -863,7 +864,12 @@ fn dist_bind(f: &Form, edit: bool) -> Result<Option<Bind>, String> {
         return Ok(f.changed("mode").then_some(Bind::Nothing));
     }
     let Some(h) = repo else {
-        return if edit { Ok(None) } else { Err("Repository is required unless Serve = none".into()) };
+        return match edit {
+            false => Err("Repository is required unless Serve = none".into()),
+            // Without a repository nothing is bound: a changed Serve or number would send nothing.
+            true if f.changed("mode") || f.changed("number") => Err("pick the repository to change what it serves".into()),
+            true => Ok(None),
+        };
     };
     if mode == MODES[0] {
         return Ok(Some(Bind::Latest(h)));
@@ -1461,6 +1467,28 @@ mod tests {
             "Pulp does not serve one version of a push repository: choose Serve = repository (latest)"
         );
         assert!(app.jobs.is_empty(), "refused before any request");
+    }
+
+    /// The Repository field is empty on edit (empty keeps the binding): a changed Serve or Version number without it
+    /// would send nothing and say "done" while clients still pull the old content.
+    #[tokio::test]
+    async fn a_serve_change_on_edit_needs_the_repository() {
+        let server = wiremock::MockServer::start().await;
+        let (mut app, _rx) = connected(&server).await;
+        app.list.kind = dists(DistKind::Container);
+        let latest = ctr_dist(1, "web", "ns/web", json!({ "repository": SYNC }));
+        let nothing = ctr_dist(2, "idle", "ns/idle", json!({}));
+        for (d, change) in [
+            (&latest, vec![("mode", "one version"), ("number", "3")]),
+            (&latest, vec![("number", "3")]),
+            (&nothing, vec![("mode", "repository (latest)")]),
+        ] {
+            actions::run(&mut app, Act::Edit, d.clone());
+            let Some(Modal::Form { mut form, mut submit }) = app.modal.take() else { panic!("no form") };
+            change.iter().for_each(|(k, v)| set(&mut form, k, v));
+            assert_eq!(submit(&mut app, &form), Err("pick the repository to change what it serves".to_string()), "{change:?}");
+            assert!(app.jobs.is_empty(), "refused before any request: {change:?}");
+        }
     }
 
     #[tokio::test]
