@@ -820,8 +820,10 @@ fn put_plain(b: &mut Value, fld: &Field, v: &str, edit: bool) {
 /// unchanged Serve = none). Pulp refuses one version of a push repository (HTTP 400): refused here before any request.
 fn dist_bind(f: &Form, edit: bool) -> Result<Option<Bind>, String> {
     let (mode, repo) = (f.get("mode"), f.opt("repository").map(str::to_string));
+    // A new distribution starts at the latest version, so Serve = none was chosen; an edit that starts at none and leaves
+    // it keeps the binding.
     if mode == MODES[2] {
-        return Ok((!edit || f.changed("mode")).then_some(Bind::Nothing));
+        return Ok(f.changed("mode").then_some(Bind::Nothing));
     }
     let Some(h) = repo else {
         return if edit { Ok(None) } else { Err("Repository is required unless Serve = none".into()) };
@@ -1298,6 +1300,7 @@ mod tests {
         assert_eq!(lines, ["Delete remote mirror. Repository content and versions are not affected."]);
     }
 
+    use super::dist_form;
     use crate::pulp::container::DistKind;
     use crate::tui::kinds::s;
 
@@ -1491,6 +1494,67 @@ mod tests {
         assert_eq!(form.get("distributions"), "/d/1/\n/d/2/");
     }
 
+    #[test]
+    fn a_distribution_form_shows_what_the_distribution_serves_and_made() {
+        let latest = json!({ "name": "web", "repository": SYNC, "repository_version": null });
+        let pinned = json!({ "name": "web", "repository": null, "repository_version": format!("{SYNC}versions/2/") });
+        let nothing = json!({ "name": "web", "repository": null, "repository_version": null });
+        let serve = |item: Option<&serde_json::Value>| dist_form(DistKind::Container, None, item).get("mode").to_string();
+        assert_eq!(serve(Some(&latest)), "repository (latest)");
+        assert_eq!(serve(Some(&pinned)), "one version");
+        assert_eq!(serve(Some(&nothing)), "none");
+        assert_eq!(serve(None), "repository (latest)", "a new distribution serves the latest version");
+        let shown = |hub: serde_json::Value| {
+            let form = dist_form(DistKind::PullThrough, None, Some(&hub));
+            form.fields.iter().find(|f| f.key == "distributions").map(|f| f.shown.clone()).unwrap()
+        };
+        assert_eq!(shown(json!({ "name": "hub", "distributions": ["/d/1/", "/d/2/"] })), "2 selected");
+        assert_eq!(shown(json!({ "name": "hub", "distributions": [] })), "");
+    }
+
+    #[tokio::test]
+    async fn distribution_labels_are_sent_on_create_and_cleared_on_edit() {
+        let server = wiremock::MockServer::start().await;
+        let (c, d) =
+            (format!("{API}distributions/container/container/"), ctr_dist(1, "web", "ns/web", json!({ "pulp_labels": { "a": "b" } })));
+        let href = s(&d, "pulp_href");
+        answer(&server, "POST", &c, 202, json!({ "task": format!("{API}tasks/1/") })).await;
+        answer(&server, "PATCH", &href, 202, json!({ "task": format!("{API}tasks/2/") })).await;
+        let (mut app, mut rx) = connected(&server).await;
+        app.list.kind = dists(DistKind::Container);
+        actions::run(&mut app, Act::Create, json!(null));
+        fill_and_submit(&mut app, &[("name", "web"), ("base_path", "ns/web"), ("mode", "none"), ("labels", "a=b")]);
+        settle(&mut app, &mut rx).await;
+        let want =
+            json!({ "name": "web", "base_path": "ns/web", "repository": null, "repository_version": null, "pulp_labels": { "a": "b" } });
+        assert_eq!(bodies(&server, "POST", &c).await, [want]);
+        actions::run(&mut app, Act::Edit, d);
+        fill_and_submit(&mut app, &[("labels", "")]);
+        settle(&mut app, &mut rx).await;
+        assert_eq!(bodies(&server, "PATCH", &href).await, [json!({ "pulp_labels": {} })]);
+    }
+
+    #[tokio::test]
+    async fn pull_through_distribution_delete_counts_none_or_one() {
+        let href = format!("{API}distributions/container/pull-through/1/");
+        let one = ["Delete pull-through distribution hub.", "Pulp also deletes the 1 distribution(s) it made; their repositories stay."];
+        let none = ["Delete pull-through distribution hub."];
+        for (hub, want) in [
+            (json!({ "pulp_href": href, "name": "hub", "distributions": [] }), &none[..]),
+            (json!({ "pulp_href": href, "name": "hub" }), &none[..]),
+            (json!({ "pulp_href": href, "name": "hub", "distributions": ["/d/1/"] }), &one[..]),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            get(&server, &href, hub.clone()).await;
+            let (mut app, mut rx) = connected(&server).await;
+            app.list.kind = dists(DistKind::PullThrough);
+            actions::run(&mut app, Act::Delete, json!({ "pulp_href": href, "name": "hub" }));
+            settle(&mut app, &mut rx).await;
+            let Some(Modal::Confirm { lines, .. }) = app.modal.take() else { panic!("no confirm") };
+            assert_eq!(lines, want, "{hub}");
+        }
+    }
+
     #[tokio::test]
     async fn pull_through_distribution_create_sends_the_remote_and_its_distributions() {
         let server = wiremock::MockServer::start().await;
@@ -1613,6 +1677,10 @@ mod tests {
         fill_and_submit(&mut app, &[("name", "team"), ("labels", "a=b")]);
         settle(&mut app, &mut rx).await;
         assert_eq!(bodies(&server, "POST", &c).await, [json!({ "name": "team", "pulp_labels": { "a": "b" } })]);
+        actions::run(&mut app, Act::Create, json!(null));
+        fill_and_submit(&mut app, &[("name", "ops")]);
+        settle(&mut app, &mut rx).await;
+        assert_eq!(bodies(&server, "POST", &c).await[1..], [json!({ "name": "ops", "pulp_labels": {} })], "a create sends every field");
     }
 
     #[test]
@@ -1990,10 +2058,13 @@ mod tests {
             json!({ "pulp_href": format!("{API}tasks/2/"), "state": "completed", "created_resources": [format!("{dst}versions/4/")] });
         get(&server, &format!("{API}tasks/2/"), done).await;
         let unit = format!("{API}content/container/manifests/1/");
+        app.list.marked.insert(unit.clone());
         actions::run(&mut app, Act::AddToRepo, json!({ "pulp_href": unit, "digest": DIGEST }));
         fill_and_submit(&mut app, &[("target", &dst)]);
+        assert!(!app.list.marked.is_empty(), "the marks stay until the task succeeds");
         settle(&mut app, &mut rx).await;
         assert_eq!(bodies(&server, "POST", &format!("{dst}add/")).await, [json!({ "content_units": [unit] })]);
+        assert!(app.list.marked.is_empty(), "the marks go after the success");
         let notices: Vec<_> = app.notices.iter().map(|n| n.text.clone()).collect();
         assert!(notices.contains(&"added 1 unit(s) to dst: version 4".to_string()), "{notices:?}");
     }
@@ -2023,6 +2094,28 @@ mod tests {
         settle(&mut app, &mut rx).await;
         let latest = json!({ "source_repository": src, "digests": [DIGEST] });
         assert_eq!(bodies(&server, "POST", &format!("{dst}copy_manifests/")).await, [latest]);
+    }
+
+    #[tokio::test]
+    async fn tags_take_no_digests_and_manifests_take_no_names() {
+        let server = wiremock::MockServer::start().await;
+        let (dst, src) = (format!("{API}repositories/container/container/1/"), format!("{API}repositories/container/container-push/2/"));
+        let (mut app, _rx) = copy_form(&server).await;
+        let row = json!({ "pulp_href": dst, "name": "dst" });
+        let wrong = [
+            ("tags", "digests", DIGEST, "digests and media types are for manifests: leave them empty to copy tags"),
+            ("tags", "media_types", "application/a", "digests and media types are for manifests: leave them empty to copy tags"),
+            ("manifests", "names", "latest", "tag names are for tags: leave them empty to copy manifests"),
+        ];
+        for (what, key, value, error) in wrong {
+            actions::run(&mut app, Act::CopyContent, row.clone());
+            let Some(Modal::Form { mut form, mut submit }) = app.modal.take() else { panic!("no form") };
+            for (k, v) in [("what", what), ("source", src.as_str()), (key, value)] {
+                set(&mut form, k, v);
+            }
+            assert_eq!(submit(&mut app, &form), Err(error.to_string()), "{what} {key}");
+        }
+        assert!(bodies(&server, "POST", &format!("{dst}copy_tags/")).await.is_empty());
     }
 
     #[tokio::test]
@@ -2082,6 +2175,7 @@ mod tests {
         settle(&mut app, &mut rx).await;
         let Some(Modal::Form { mut form, mut submit }) = app.modal.take() else { panic!("no form") };
         assert!(form.notes.is_empty());
+        assert_eq!(form.fields.iter().map(|f| f.key.as_str()).collect::<Vec<_>>(), ["service", "future_base_path", "tags"]);
         set(&mut form, "service", SERVICE);
         assert_eq!(form.validate(), Err("Future base path is required".into()));
         set(&mut form, "future_base_path", "ns/web");
@@ -2127,8 +2221,9 @@ mod tests {
         actions::run(&mut app, Act::RemoveSignatures, json!({ "pulp_href": repo, "name": "ns/p", "latest_version_href": latest }));
         fill_and_submit(&mut app, &[("key_id", "0xABCD")]);
         settle(&mut app, &mut rx).await;
-        let Some(Modal::Confirm { lines, on_yes: Some(yes), .. }) = app.modal.take() else { panic!("no confirm") };
+        let Some(Modal::Confirm { lines, typed, on_yes: Some(yes), .. }) = app.modal.take() else { panic!("no confirm") };
         assert_eq!(lines, ["Remove the signatures of key 0xABCD from ns/p in a new version."]);
+        assert_eq!(typed, None, "no version goes: a yes is enough");
         assert!(bodies(&server, "POST", &format!("{repo}remove_signatures/")).await.is_empty(), "nothing is sent before a yes");
         yes(&mut app);
         settle(&mut app, &mut rx).await;
