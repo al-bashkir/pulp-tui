@@ -6,6 +6,8 @@ use super::kinds_container::ContainerScreen;
 use crate::config::Config;
 use crate::filters::format_rules;
 use crate::pulp::container::{DistKind, RemoteKind, RepoKind};
+/// Last path segment of an href (short id for display); the domain names unseen objects by it too.
+pub use crate::pulp::ops::short;
 use crate::pulp::{Capabilities, Feature, RepoType, deb};
 use crate::store::{LIBRARY, Store};
 use anyhow::Result;
@@ -152,15 +154,6 @@ pub fn s(v: &Value, k: &str) -> String {
             }
         }
         Some(x) => x.to_string(),
-    }
-}
-
-/// Last path segment of an href (short id for display).
-pub fn short(href: &str) -> String {
-    let t = href.trim_end_matches('/');
-    match t.rsplit_once("/versions/") {
-        Some((repo, n)) => format!("{}@v{n}", repo.rsplit('/').next().unwrap_or_default().chars().take(8).collect::<String>()),
-        None => t.rsplit('/').next().unwrap_or_default().chars().take(13).collect(),
     }
 }
 

@@ -206,6 +206,15 @@ pub fn version_number(v: &str) -> u64 {
     v.trim_end_matches('/').rsplit('/').next().and_then(|n| n.parse().ok()).unwrap_or(0)
 }
 
+/// Last path segment of an href (short id for display).
+pub fn short(href: &str) -> String {
+    let t = href.trim_end_matches('/');
+    match t.rsplit_once("/versions/") {
+        Some((repo, n)) => format!("{}@v{n}", repo.rsplit('/').next().unwrap_or_default().chars().take(8).collect::<String>()),
+        None => t.rsplit('/').next().unwrap_or_default().chars().take(13).collect(),
+    }
+}
+
 /// The distributions that make Pulp refuse to delete `version`, each with the reason: pulpcore
 /// `Repository.protected_versions`. `pubs`: the publications of its repository (the list has only
 /// complete ones). File, RPM and Deb distributions serve from publications.
