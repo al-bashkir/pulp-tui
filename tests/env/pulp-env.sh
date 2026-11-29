@@ -7,7 +7,8 @@
 #   tests/env/pulp-env.sh pg-up | pg-down   PostgreSQL for the shared-database tests
 #   tests/env/pulp-env.sh deb-signing-up [pulp1|pulp2]   Deb Release signing service (test GPG key)
 #   tests/env/pulp-env.sh rpm-signing-up [pulp1|pulp2]   RPM metadata signing service (same key)
-#   tests/env/pulp-env.sh up-all | down-all   pulp1, pulp2, PostgreSQL and the fixture http server (down-all: pulp3 too)
+#   tests/env/pulp-env.sh container-image   build localhost/pulp-tui-fixture:1 and :2 (one-file OCI images, for pulp_container tests)
+#   tests/env/pulp-env.sh up-all | down-all  pulp1, pulp2, PostgreSQL and the fixture http server (down-all: pulp3 too)
 #
 # pulp1 (port 8080) is the main/downstream server. pulp2 (port 8081) is only
 # needed by the replication tests (upstream). pulp3 (port 8082) has no CONTENT_ORIGIN, the
@@ -223,6 +224,22 @@ EOS
   echo "$svc registered on $name"
 }
 
+# Two tiny one-file OCI images on the host (localhost/pulp-tui-fixture:1 and :2) for the pulp_container
+# live tests: `podman push` sends them to Pulp. Idempotent: an existing image is kept.
+container_image() {
+  local n ctr
+  for n in 1 2; do
+    if $RUNTIME image exists "localhost/pulp-tui-fixture:$n"; then continue; fi
+    mkdir -p "$ENV_DIR"
+    echo "fixture $n" >"$ENV_DIR/fixture-$n.txt"
+    ctr=$(buildah from scratch)
+    buildah copy "$ctr" "$ENV_DIR/fixture-$n.txt" /fixture.txt >/dev/null
+    buildah commit --quiet "$ctr" "localhost/pulp-tui-fixture:$n" >/dev/null
+    buildah rm "$ctr" >/dev/null
+    echo "built localhost/pulp-tui-fixture:$n"
+  done
+}
+
 cmd=${1:-status}
 shift || true
 case "$cmd" in
@@ -234,8 +251,9 @@ case "$cmd" in
   http-down) http_down ;;
   deb-signing-up) deb_signing_up "${1:-pulp1}" ;;
   rpm-signing-up) rpm_signing_up "${1:-pulp1}" ;;
+  container-image) container_image ;;
   up-all) up pulp1; up pulp2; pg_up; http_up ;;
   down-all) down pulp1; down pulp2; down pulp3; pg_down; http_down ;;
   status) $RUNTIME ps -a --filter name=pulp --format '{{.Names}} {{.Status}} {{.Ports}}' ;;
-  *) echo "usage: $0 up|down|status [pulp1|pulp2|pulp3] | pg-up|pg-down | http-up|http-down | deb-signing-up|rpm-signing-up [pulp1|pulp2] | up-all|down-all" >&2; exit 2 ;;
+  *) echo "usage: $0 up|down|status [pulp1|pulp2|pulp3] | pg-up|pg-down | http-up|http-down | deb-signing-up|rpm-signing-up [pulp1|pulp2] | container-image | up-all|down-all" >&2; exit 2 ;;
 esac
