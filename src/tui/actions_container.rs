@@ -84,7 +84,7 @@ fn remote_action(app: &mut App, kind: RemoteKind, act: Act, item: Value) {
     }
 }
 
-/// The confirm lines of a remote delete: what uses the remote. Only a pull-through distribution has a `remote`.
+/// The confirm lines of a remote delete: the repositories and the distributions that use the remote.
 async fn remote_delete_lines(ctx: &Ctx, kind: RemoteKind, href: &str, name: &str) -> anyhow::Result<Vec<String>> {
     let c = &ctx.client;
     let names = |rows: &[Value]| rows.iter().map(|r| s(r, "name")).collect::<Vec<_>>().join(", ");
@@ -94,8 +94,13 @@ async fn remote_delete_lines(ctx: &Ctx, kind: RemoteKind, href: &str, name: &str
         let repos: Page<Value> = c.list(&c.api(RepoKind::Sync.collection()), &q).await?;
         lines.push(format!("{} repository(ies) use it as default remote: {}", repos.count, names(&repos.results)));
     }
-    let all: Vec<Value> = c.list_all(&c.api(DistKind::PullThrough.collection()), &[("fields", "name,remote".into())], 100_000).await?;
-    let users: Vec<Value> = all.into_iter().filter(|d| d["remote"] == href).collect();
+    // A pull-through makes a container remote and a container distribution that points at it (`remote` is
+    // SET_NULL on delete); neither list has a `remote` filter.
+    let mut users: Vec<Value> = vec![];
+    for k in [DistKind::Container, DistKind::PullThrough].into_iter().filter(|k| ctx.caps.has_endpoint(k.collection())) {
+        let all: Vec<Value> = c.list_all(&c.api(k.collection()), &[("fields", "name,remote".into())], 100_000).await?;
+        users.extend(all.into_iter().filter(|d| d["remote"] == href));
+    }
     if !users.is_empty() {
         lines.push(format!("{} distribution(s) pull through it and stop pulling new images: {}", users.len(), names(&users)));
     }
@@ -251,6 +256,13 @@ mod tests {
             { "pulp_href": format!("{API}distributions/container/pull-through/2/"), "name": "other", "remote": format!("{API}remotes/container/pull-through/9/") },
         ]));
         get(&server, &format!("{API}distributions/container/pull-through/"), dists).await;
+        // A pull-through makes a container remote and a container distribution that points at it.
+        let cached = page(json!([
+            { "pulp_href": format!("{API}distributions/container/container/1/"), "name": "cached", "remote": href },
+            { "pulp_href": format!("{API}distributions/container/container/2/"), "name": "plain", "remote": format!("{API}remotes/container/container/9/") },
+            { "pulp_href": format!("{API}distributions/container/container/3/"), "name": "pushed", "remote": null },
+        ]));
+        get(&server, &format!("{API}distributions/container/container/"), cached).await;
         answer(&server, "DELETE", &href, 202, json!({ "task": format!("{API}tasks/1/") })).await;
         let (mut app, mut rx) = connected(&server).await;
         app.list.kind = remotes(RemoteKind::Container);
@@ -262,7 +274,7 @@ mod tests {
             [
                 "Delete remote hello. Repository content and versions are not affected.",
                 "1 repository(ies) use it as default remote: web",
-                "1 distribution(s) pull through it and stop pulling new images: mirror",
+                "2 distribution(s) pull through it and stop pulling new images: cached, mirror",
             ]
         );
         assert_eq!(typed.as_deref(), Some("hello"));
@@ -276,6 +288,7 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         let href = format!("{API}remotes/container/pull-through/1/");
         get(&server, &format!("{API}distributions/container/pull-through/"), page(json!([]))).await;
+        get(&server, &format!("{API}distributions/container/container/"), page(json!([]))).await;
         let (mut app, mut rx) = connected(&server).await;
         app.list.kind = remotes(RemoteKind::PullThrough);
         actions::run(&mut app, Act::Delete, json!({ "pulp_href": href, "name": "mirror" }));
