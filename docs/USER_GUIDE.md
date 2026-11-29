@@ -661,8 +661,9 @@ Delete of a distribution names what Pulp deletes with it:
   deletes the repository when it is a push repository. On a server with the push `migrate/`
   endpoint (pulp_container 2.30), it also deletes a container repository that no other
   distribution serves. The confirm names the repository.
-* A pull-through distribution also deletes the distributions that it made (and their linked
-  distributions in other namespaces). Their repositories stay. The confirm counts them.
+* A pull-through distribution also deletes the distributions in its list: the ones that pulls
+  made and the ones that a user linked to it, in any namespace. Their repositories stay. The
+  confirm counts them.
 
 Type the distribution name to delete.
 
@@ -673,10 +674,10 @@ example `ns` in `ns/web`). Columns: name, created. **c** creates one (a name and
 deletes it, **B** object roles, **i** full JSON. There is no **e**: Pulp has no `PATCH` for a
 namespace, and the name is a part of every image path below it.
 
-Delete of a namespace deletes all its distributions, and what the delete rules above name:
-the repositories that go with them, the distributions that its pull-through distributions made
-and their linked distributions in other namespaces. The confirm lists all of them with counts, a
-line with 0 is left out, and you type the namespace name.
+Delete of a namespace deletes all its distributions and its pull-through distributions, the
+distributions in other namespaces that are linked to those pull-through distributions, and the
+repositories that go with a distribution (see the rules above). The confirm lists each of these
+with counts, a line with 0 is left out, and you type the namespace name.
 
 ### Content Guards
 

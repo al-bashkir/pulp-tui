@@ -1073,12 +1073,13 @@ source in each image and its OpenAPI.
   Pulp keeps the repository when the distribution pins a version or serves nothing.
   pulp-tui reads the push `migrate/` endpoint to know this (`deletes_sole_repository`): it
   exists on 2.30.1 only, as the cascade. The confirm names the repository that goes.
-* **Delete of a pull-through distribution.** The distributions that it made go with it
-  (`on_delete=CASCADE` of the link, in all three), and their own linked distributions in other
-  namespaces. Their repositories stay.
-* **Delete of a namespace.** Pulp deletes all its distributions, and with them the repositories
-  of the rule above (a push repository; on 2.30.1 also a sole container repository), then the
-  namespace. A namespace has no `PATCH`.
+* **Delete of a pull-through distribution.** The distributions in its `distributions` list go
+  with it (`on_delete=CASCADE` of the link, in all three): those that pulls made and those
+  that a user linked through the writable field, in any namespace. Their repositories stay.
+* **Delete of a namespace.** Pulp deletes all its distributions and pull-through
+  distributions, the distributions in other namespaces that those pull-through distributions
+  list, and the repositories of the rule above (a push repository; on 2.30.1 also a sole
+  container repository), then the namespace. A namespace has no `PATCH`.
 * **One version of a push repository.** A distribution cannot serve it: Pulp answers HTTP 400
   ("cannot be distributed by specifying a ..."), in all three. The distribution form refuses it
   first.
