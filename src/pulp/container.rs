@@ -185,7 +185,11 @@ pub enum Repo {
 }
 
 impl Repo {
+    /// A repository href only: a version href is refused, so `{href}sync/` and `{href}tag/` stay valid URLs.
     pub fn parse(href: &str) -> Option<Repo> {
+        if href.contains("/versions/") {
+            return None;
+        }
         Some(match RepoKind::from_href(href)? {
             RepoKind::Sync => Repo::Sync(SyncRepo(href.to_string())),
             RepoKind::Push => Repo::Push(PushRepo(href.to_string())),
@@ -226,6 +230,9 @@ mod tests {
             assert!(Repo::parse(other).is_none(), "{other}");
         }
         assert!(matches!(Repo::parse(push), Some(Repo::Push(_))));
+        for version in [format!("{sync}versions/1/"), format!("{push}versions/2/")] {
+            assert!(Repo::parse(&version).is_none(), "a version href is not a repository: {version}");
+        }
         assert_eq!(Repo::parse(sync).map(|r| (r.kind(), r.href().to_string())), Some((RepoKind::Sync, sync.to_string())));
         assert_eq!(crate::pulp::RepoType::from_href(sync), None);
     }
