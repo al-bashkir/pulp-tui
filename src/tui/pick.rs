@@ -45,9 +45,9 @@ fn plugin_specs(caps: &Capabilities, source: &Source) -> Option<Vec<Spec>> {
     Some(match source {
         Source::Repos(Some(t)) => vec![(t.repositories(), NAME_HREF, "name", "name", "")],
         Source::Repos(None) => repo_specs(caps, NAME_HREF),
-        Source::ExportRepos => {
-            let container = container_specs(caps, ContainerPick::Repos).into_iter().map(|s| (s.0, EXPORT_FIELDS, s.2, s.3, s.4));
-            repo_specs(caps, EXPORT_FIELDS).into_iter().chain(container).collect()
+        Source::ExportRepos { container } => {
+            let more = container_specs(caps, ContainerPick::Repos).into_iter().filter(|_| *container);
+            repo_specs(caps, EXPORT_FIELDS).into_iter().chain(more.map(|s| (s.0, EXPORT_FIELDS, s.2, s.3, s.4))).collect()
         }
         Source::Remotes(t) => vec![(t.remotes(), NAME_HREF, "name", "name", "")],
         Source::SyncRemotes(t) => sync_remotes(caps, *t).into_iter().map(|(path, note)| (path, NAME_HREF, "name", "name", note)).collect(),
@@ -89,7 +89,7 @@ fn core_specs(source: &Source) -> Vec<Spec> {
         Source::Domains => vec![("domains/", NAME_HREF, "name", "pulp_href", "")],
         // No `_`: a new source is a compile error here.
         Source::Repos(_)
-        | Source::ExportRepos
+        | Source::ExportRepos { .. }
         | Source::Remotes(_)
         | Source::SyncRemotes(_)
         | Source::Distributions(_)
@@ -214,18 +214,22 @@ mod tests {
         assert!([P::Repos, P::Remotes(RemoteKind::Container), P::Distributions].into_iter().all(|p| container_specs(&none, p).is_empty()));
     }
 
+    /// A Pulp export takes container repositories; a filesystem export (publications of RPM, File and Deb) and a Content
+    /// View do not, so their pickers do not list them.
     #[test]
-    fn export_lists_container_repositories_and_the_content_view_picker_does_not() {
+    fn the_pulp_export_picker_lists_container_repositories_and_the_filesystem_and_content_view_pickers_do_not() {
         let mut caps = Capabilities::default();
         caps.versions.insert("rpm".into(), "3.0".into());
         caps.versions.insert("container".into(), "2.30.1".into());
         let paths = |s: &Source| plugin_specs(&caps, s).unwrap().into_iter().map(|x| (x.0, x.4)).collect::<Vec<_>>();
-        let export = paths(&Source::ExportRepos);
+        let pulp = Source::ExportRepos { container: true };
+        let export = paths(&pulp);
         assert!(export.contains(&("repositories/container/container/", "container")), "{export:?}");
         assert!(export.contains(&("repositories/container/container-push/", "container push")), "{export:?}");
         assert!(export.contains(&("repositories/rpm/rpm/", "rpm")), "{export:?}");
-        let fields: Vec<&str> = plugin_specs(&caps, &Source::ExportRepos).unwrap().into_iter().map(|x| x.1).collect();
+        let fields: Vec<&str> = plugin_specs(&caps, &pulp).unwrap().into_iter().map(|x| x.1).collect();
         assert!(fields.iter().all(|f| *f == "name,pulp_href,pulp_labels"), "{fields:?}");
+        assert_eq!(paths(&Source::ExportRepos { container: false }), [("repositories/rpm/rpm/", "rpm")]);
         assert!(paths(&Source::Repos(None)).iter().all(|(p, _)| !p.starts_with("repositories/container/")));
     }
 

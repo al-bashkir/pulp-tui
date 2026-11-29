@@ -1435,7 +1435,8 @@ fn exporter_fields(caps: Option<&Capabilities>, fs: bool, edit: bool, item: &Val
     ];
     if !fs {
         let repos: Vec<&str> = item["repositories"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-        let mut pick = Field::pick("repositories", "Repositories", Source::ExportRepos).multi().required().value(repos.join("\n"));
+        let source = Source::ExportRepos { container: true };
+        let mut pick = Field::pick("repositories", "Repositories", source).multi().required().value(repos.join("\n"));
         if !repos.is_empty() {
             pick.shown = format!("{} selected", repos.len());
         }
@@ -1591,7 +1592,7 @@ fn chosen_versions(text: &str, exporter: &str, repos: &[ExportRepo]) -> Result<V
 fn fs_export(app: &mut App, href: String, name: String, path: String) {
     let what = vec!["publication".to_string(), "repository version".to_string()];
     let mut fields = vec![
-        Field::pick("repo", "Repository", Source::ExportRepos).required(),
+        Field::pick("repo", "Repository", Source::ExportRepos { container: false }).required(),
         Field::new("number", "Version number", FieldKind::Number).help("empty = latest"),
     ];
     if caps(app).is_none_or(|c| c.has_field("FilesystemExport", "start_repository_version")) {
@@ -3151,15 +3152,18 @@ mod tests {
         assert_eq!(f.fields.iter().map(|x| x.key.as_str()).collect::<Vec<_>>(), ["repo", "number", "what"]);
     }
 
-    /// The filesystem export knows publications of RPM, File and Deb only: a container repository is refused at submit.
+    /// The filesystem export knows publications of RPM, File and Deb only: its picker does not list a container
+    /// repository, and a typed one is refused at submit.
     #[tokio::test]
     async fn filesystem_export_refuses_a_container_repository() {
+        use crate::tui::form::{FieldKind, Source};
         use crate::tui::kinds::Act;
         let server = MockServer::start().await;
         let (mut app, _rx) = connected(&server, Arc::new(crate::store::Store::open_in_memory().await.unwrap())).await;
         app.list.kind = Kind::FsExporters;
         let item = json!({ "pulp_href": FS, "name": "web", "path": "/var/lib/pulp/exports/web", "method": "write" });
         let (mut f, mut submit) = open_form(&mut app, Act::Export, item);
+        assert_eq!(f.fields[0].kind, FieldKind::Pick { source: Source::ExportRepos { container: false }, multi: false });
         set(&mut f, "repo", "/pulp/api/v3/repositories/container/container-push/1/");
         assert_eq!(submit(&mut app, &f), Err("pick an RPM, File or Deb repository".to_string()));
         assert!(app.jobs.is_empty(), "nothing is sent");
