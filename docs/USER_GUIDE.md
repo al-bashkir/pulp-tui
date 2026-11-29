@@ -655,8 +655,13 @@ form has **Serve**: `repository (latest)`, `one version` (with **Version number*
 latest version now) or `none`. Pulp does not serve one version of a push repository: the form
 refuses it before any request. On edit, **Repository** is empty: empty keeps what it serves. To
 change **Serve** or **Version number**, pick the repository; the form refuses the change without
-it. **Private** and **Hidden** are flags. An edit that changes what it serves, its base path, its
-content guard or **Private** shows each value now and after, and you type its name.
+it. **Private** and **Hidden** are flags. An edit that changes what it serves, its base path or
+**Private** shows each value now and after, and you type its name.
+
+The container and pull-through distribution forms have no content guard field. Pulp sets its own
+content-redirect guard on these distributions and resets it on every edit, and its API refuses
+another guard: pulp_container names a route for that field that does not exist (**i** shows the
+guard).
 
 A **Pull-through Distribution** (`t` again) has a remote and the columns name, base path, remote
 and `in list`. `in list` counts the distributions in its list: the ones that pulls of clients

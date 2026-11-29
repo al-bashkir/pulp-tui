@@ -1,9 +1,9 @@
 //! pulp_container actions: the container screens and the container rows of the Versions screen.
 
 use super::actions::{
-    ap, caps, confirm_mirror, follow, goes_lines, guard_options, latest_goes, read_guard_names, remote_fields, remote_policies, repair,
-    repo_body, retain_keep, retained_away, save_remote, served_by, show_new_version, submit, sync_history, tuning_fields, url_change_lines,
-    version_compare, version_delete_dialog,
+    ap, caps, confirm_mirror, follow, goes_lines, latest_goes, remote_fields, remote_policies, repair, repo_body, retain_keep,
+    retained_away, save_remote, served_by, show_new_version, submit, sync_history, tuning_fields, url_change_lines, version_compare,
+    version_delete_dialog,
 };
 use super::app::{App, Ctx};
 use super::form::{Field, FieldKind, Form, Source, format_labels, parse_labels};
@@ -729,7 +729,7 @@ fn dist_action(app: &mut App, kind: DistKind, act: Act, item: Value) {
                 keep_marker(&b, marked.as_deref())?;
                 let bind = if kind == DistKind::Container { dist_bind(f, edit)? } else { None };
                 let label = format!("{} distribution {}", if edit { "update" } else { "create" }, f.get("name"));
-                dist_save(app, kind, edit.then(|| (href.clone(), name.clone())), b, bind, guard_options(f), label);
+                dist_save(app, kind, edit.then(|| (href.clone(), name.clone())), b, bind, label);
                 Ok(())
             });
         }
@@ -762,7 +762,6 @@ fn dist_form(kind: DistKind, caps: Option<&Capabilities>, item: Option<&Value>) 
         Field::new(k, label, FieldKind::Bool).value(if v[k] == true { "true" } else { "false" }).help(help)
     };
     fields.extend([
-        Field::pick("content_guard", "Content guard", Source::ContentGuards).value(s(&v, "content_guard")),
         flag("private", "Private", "only users with the pull permission can pull"),
         flag("hidden", "Hidden", "not listed by the content app"),
         Field::text("description", "Description").value(s(&v, "description")),
@@ -771,7 +770,11 @@ fn dist_form(kind: DistKind, caps: Option<&Capabilities>, item: Option<&Value>) 
     let kept = |k: &str| matches!(k, "mode" | "repository" | "number" | "labels") || caps.is_none_or(|c| c.has_field(kind.schema(), k));
     fields.retain(|f| kept(&f.key));
     let title = if item.is_some() { format!("Edit distribution {}", s(&v, "name")) } else { format!("New {} distribution", kind.label()) };
-    let form = Form::new(title, fields);
+    // No guard field: the serializer field names a route that does not exist, so Pulp refuses every guard href (2.22.8,
+    // 2.27.0, 2.30.1), and its validate() sets the default content-redirect guard when the request has none.
+    let form = Form::new(title, fields).note(
+        "Content guard: Pulp sets its own content-redirect guard on this distribution and resets it on every edit; its API refuses another guard (a route mismatch in pulp_container).",
+    );
     match marked {
         Some(p) => {
             form.note(format!("Base path: {p}. Pulp keeps it in the label {} and does not let it change.", container::PULL_THROUGH_LABEL))
@@ -898,16 +901,8 @@ async fn set_binding(c: &PulpClient, bind: &Bind, b: &mut Value) -> anyhow::Resu
 }
 
 /// Save the distribution form: at once, or after the typed name when the edit of `current` (href, name) changes what
-/// pulls get (the binding, the base path, the content guard or the private flag).
-fn dist_save(
-    app: &mut App,
-    kind: DistKind,
-    current: Option<(String, String)>,
-    mut b: Value,
-    bind: Option<Bind>,
-    guards: Vec<(String, String)>,
-    label: String,
-) {
+/// pulls get (the binding, the base path or the private flag).
+fn dist_save(app: &mut App, kind: DistKind, current: Option<(String, String)>, mut b: Value, bind: Option<Bind>, label: String) {
     app.job(label.clone(), move |ctx| async move {
         let c = &ctx.client;
         if let Some(bind) = &bind {
@@ -915,7 +910,7 @@ fn dist_save(
         }
         let confirm = match &current {
             Some((href, name)) if changes_pulls(&b, bind.is_some()) => {
-                Some((name.clone(), dist_edit_lines(c, kind, href, &b, bind.is_some(), guards).await?))
+                Some((name.clone(), dist_edit_lines(c, kind, href, &b, bind.is_some()).await?))
             }
             _ => None,
         };
@@ -937,10 +932,9 @@ fn dist_submit(app: &mut App, kind: DistKind, current: Option<(String, String)>,
     })
 }
 
-/// Whether the request body `b` changes what pulls get: a binding (`bound`), the base path, the content guard or the
-/// private flag.
+/// Whether the request body `b` changes what pulls get: a binding (`bound`), the base path or the private flag.
 fn changes_pulls(b: &Value, bound: bool) -> bool {
-    bound || ["base_path", "content_guard", "private"].iter().any(|k| b.get(k).is_some())
+    bound || ["base_path", "private"].iter().any(|k| b.get(k).is_some())
 }
 
 /// What container distribution `d` (or the binding fields of a request body) serves.
@@ -953,18 +947,9 @@ fn serves(d: &Value) -> String {
 }
 
 /// The confirm lines of an edit of distribution `href` with the request body `b`: what it serves now and, when `bound`
-/// (`b` has the binding), after; then the base path, content guard and private flag now and after (those that `b`
-/// changes). `guards`: known guard names (href, name).
-async fn dist_edit_lines(
-    c: &PulpClient,
-    kind: DistKind,
-    href: &str,
-    b: &Value,
-    bound: bool,
-    mut guards: Vec<(String, String)>,
-) -> anyhow::Result<Vec<String>> {
+/// (`b` has the binding), after; then the base path and private flag now and after (those that `b` changes).
+async fn dist_edit_lines(c: &PulpClient, kind: DistKind, href: &str, b: &Value, bound: bool) -> anyhow::Result<Vec<String>> {
     let d: Value = c.get(href, &[]).await?;
-    read_guard_names(c, &d, b, &mut guards).await;
     // A pull-through distribution has no registry path.
     let path = d["registry_path"].as_str().or(kind.marked_path(&d)).or(d["base_path"].as_str()).unwrap_or_default();
     let mut lines = vec![format!("Distribution {} ({path})", s(&d, "name"))];
@@ -974,7 +959,7 @@ async fn dist_edit_lines(
     if bound {
         lines.push(format!("  will serve: {}", serves(b)));
     }
-    lines.extend(url_change_lines(&d, b, &guards));
+    lines.extend(url_change_lines(&d, b, &[]));
     if let Some(on) = b["private"].as_bool() {
         let yes = |on: bool| if on { "yes" } else { "no" };
         lines.push(format!("  private: {} -> {}", yes(d["private"] == true), yes(on)));
@@ -1562,13 +1547,47 @@ mod tests {
         assert_eq!(bodies(&server, "PATCH", &href).await.last(), Some(&json!({ "hidden": true, "pulp_labels": { "team": "ops" } })));
     }
 
+    /// pulp_container refuses every `content_guard` value on these distributions (its field names a route that does not
+    /// exist; 2.22.8, 2.27.0, 2.30.1) and sets its own content-redirect guard on each save: the forms have no guard
+    /// field, say why, and no create or edit sends one.
+    #[tokio::test]
+    async fn distribution_forms_have_no_content_guard_and_send_none() {
+        let server = wiremock::MockServer::start().await;
+        let guard = format!("{API}contentguards/core/content_redirect/1/");
+        let note = "Content guard: Pulp sets its own content-redirect guard on this distribution and resets it on every edit; its API refuses another guard (a route mismatch in pulp_container).";
+        let (mut app, mut rx) = connected(&server).await;
+        for (kind, fill) in [
+            (DistKind::Container, vec![("name", "web"), ("base_path", "ns/web"), ("mode", "none")]),
+            (DistKind::PullThrough, vec![("name", "hub"), ("base_path", "hub"), ("remote", "/r/1/")]),
+        ] {
+            let c = format!("{API}{}", kind.collection());
+            let href = format!("{c}1/");
+            answer(&server, "POST", &c, 202, json!({ "task": format!("{API}tasks/1/") })).await;
+            answer(&server, "PATCH", &href, 202, json!({ "task": format!("{API}tasks/2/") })).await;
+            app.list.kind = dists(kind);
+            let row = json!({ "pulp_href": href, "name": "d", "base_path": "ns/d", "content_guard": guard, "remote": "/r/1/",
+                "distributions": [], "pulp_labels": {} });
+            for (act, item, values) in [(Act::Create, json!(null), fill), (Act::Edit, row, vec![("description", "x")])] {
+                actions::run(&mut app, act, item);
+                let Some(Modal::Form { form, .. }) = &app.modal else { panic!("no form: {kind:?} {act:?}") };
+                assert!(form.fields.iter().all(|f| f.key != "content_guard"), "{kind:?} {act:?}");
+                assert!(form.notes.contains(&note.to_string()), "{kind:?} {act:?}: {:?}", form.notes);
+                fill_and_submit(&mut app, &values);
+                settle(&mut app, &mut rx).await;
+            }
+            let sent = [bodies(&server, "POST", &c).await, bodies(&server, "PATCH", &href).await].concat();
+            assert_eq!(sent.len(), 2, "{kind:?}: {sent:?}");
+            assert!(sent.iter().all(|b| b.get("content_guard").is_none()), "{kind:?}: {sent:?}");
+        }
+    }
+
     #[test]
     fn distribution_forms_follow_the_kind_and_the_schema() {
         use super::dist_form;
         let keys = |k, caps: Option<&Capabilities>, item: Option<&serde_json::Value>| {
             dist_form(k, caps, item).fields.into_iter().map(|f| (f.key, f.required)).collect::<Vec<_>>()
         };
-        let common = ["content_guard", "private", "hidden", "description", "labels"].map(|k| (k.to_string(), false));
+        let common = ["private", "hidden", "description", "labels"].map(|k| (k.to_string(), false));
         let head = |more: &[(&str, bool)]| {
             let mut v = vec![("name".to_string(), true), ("base_path".to_string(), true)];
             v.extend(more.iter().map(|(k, r)| (k.to_string(), *r)));
