@@ -18,6 +18,14 @@ pub enum ContainerScreen {
     },
 }
 
+/// What a container picker lists; its value is the object's `pulp_href`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ContainerPick {
+    Repos,
+    Remotes(RemoteKind),
+    Distributions,
+}
+
 use ContainerScreen as C;
 
 impl ContainerScreen {
@@ -134,7 +142,9 @@ impl ContainerScreen {
     pub fn actions(&self) -> Vec<Act> {
         use Act::*;
         match self {
-            C::Repos(_) => vec![Versions, Content, ObjectRoles, Inspect],
+            C::Repos(RepoKind::Sync) => vec![Versions, Content, Create, Edit, Delete, ObjectRoles, Inspect],
+            // Pulp makes a push repository on the first push and removes it with its distribution.
+            C::Repos(RepoKind::Push) => vec![Versions, Content, Edit, ObjectRoles, Inspect],
             C::Remotes(_) => vec![Create, Edit, Delete, ObjectRoles, Inspect],
             C::Distributions(_) | C::Namespaces => vec![ObjectRoles, Inspect],
             C::Content { .. } => vec![Inspect],
@@ -372,7 +382,7 @@ mod tests {
             }
         }
         use ContainerScreen as C;
-        assert_eq!(C::Repos(RepoKind::Push).actions(), [Act::Versions, Act::Content, Act::ObjectRoles, Act::Inspect]);
+        assert_eq!(C::Repos(RepoKind::Push).actions(), [Act::Versions, Act::Content, Act::Edit, Act::ObjectRoles, Act::Inspect]);
         assert_eq!(C::Namespaces.actions(), [Act::ObjectRoles, Act::Inspect]);
         assert_eq!(C::Content { version: PUSH_V.into(), kind: ContentKind::Blob }.actions(), [Act::Inspect]);
     }

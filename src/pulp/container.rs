@@ -2,7 +2,9 @@
 //! A container family beside `RepoType`: the plugin has two repository kinds, two remote kinds and two
 //! distribution kinds, so it does not fit the one-collection-per-type shape of `RepoType`.
 
-use super::models::{ContentType, text};
+use super::client::{PulpClient, Result};
+use super::models::{ContentType, Distribution, text};
+use super::ops::repo_of_version;
 
 /// Key of the plugin in the status `versions` list.
 pub const COMPONENT: &str = "container";
@@ -157,6 +159,28 @@ pub const CONTENT_TYPES: &[ContentType] = &[
     },
 ];
 
+/// All container distributions (callers match their repository bindings client-side).
+pub async fn distributions(c: &PulpClient) -> Result<Vec<Distribution>> {
+    c.list_all(&c.api(DistKind::Container.collection()), &[], 100_000).await
+}
+
+/// The distributions in `ds` that make Pulp refuse to delete `version` and keep it on retention (pulpcore
+/// `Repository.protected_versions`; container distributions do not serve publications): pinned to it, or following its
+/// repository while it is `latest`.
+pub fn protecting<'a>(version: &str, latest: &str, ds: &'a [Distribution]) -> Vec<(&'a Distribution, &'static str)> {
+    let repo = repo_of_version(version);
+    let reason = |d: &Distribution| {
+        if d.repository_version.as_deref() == Some(version) {
+            Some("pinned to this version")
+        } else if version == latest && d.repository.as_deref() == Some(repo.as_str()) {
+            Some("follows the repository; this is its latest version")
+        } else {
+            None
+        }
+    };
+    ds.iter().filter_map(|d| reason(d).map(|why| (d, why))).collect()
+}
+
 /// Href of a `Sync` repository. Only `Repo::parse` makes one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncRepo(String);
@@ -287,6 +311,20 @@ mod tests {
             ("signatures", "content/container/signatures/", "name", "{container_manifest_signature_href}set_label/")
         );
         assert_eq!((COMPONENT, NAMESPACES), ("container", "pulp_container/namespaces/"));
+    }
+
+    #[test]
+    fn container_versions_are_protected_by_pins_and_by_following_the_latest() {
+        let repo = "/pulp/api/v3/repositories/container/container/1/";
+        let v = |n: u32| format!("{repo}versions/{n}/");
+        let d = |name: &str, k: &str, h: String| -> Distribution {
+            serde_json::from_value(json!({ "pulp_href": "/d/", "name": name, "base_path": name, k: h })).unwrap()
+        };
+        let ds = [d("A", "repository_version", v(1)), d("B", "repository", repo.into())];
+        let why = |n: u32| protecting(&v(n), &v(3), &ds).into_iter().map(|(d, why)| format!("{}: {why}", d.name)).collect::<Vec<_>>();
+        assert_eq!(why(1), ["A: pinned to this version"]);
+        assert_eq!(why(3), ["B: follows the repository; this is its latest version"]);
+        assert!(why(2).is_empty());
     }
 
     #[test]

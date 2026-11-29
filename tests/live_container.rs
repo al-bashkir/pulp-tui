@@ -148,3 +148,65 @@ async fn container_remotes_through_the_tui() {
         eprintln!("skipping the pull-through remote: the server has no {}", RemoteKind::PullThrough.collection());
     }
 }
+
+#[tokio::test]
+async fn container_repositories_through_the_tui() {
+    if !live_enabled() {
+        return;
+    }
+    let c = client();
+    let (mut app, mut rx) = app().await;
+    if !app.conn.as_ref().unwrap().caps.supports(Feature::Container) {
+        eprintln!("skipping: the server has no pulp_container plugin");
+        return;
+    }
+    let prefix = unique("it-ctr-repo");
+    let (name, sync) = (format!("{prefix}-s"), Kind::Container(ContainerScreen::Repos(RepoKind::Sync)));
+    let body = serde_json::json!({ "name": name, "url": upstream_from_downstream(), "upstream_name": format!("{prefix}/up") });
+    let remote = create(&c, RemoteKind::Container.collection(), body, "/remotes/").await;
+
+    open_list(&mut app, &mut rx, sync.clone(), &name).await;
+    run(&mut app, Act::Create, Value::Null);
+    fill(&mut app, &[("name", &name), ("remote", &remote), ("retain_repo_versions", "2")]);
+    settle_tasks(&mut app, &mut rx).await;
+    open_list(&mut app, &mut rx, sync.clone(), &name).await;
+    let r = row(&app, "name", &name).unwrap_or_else(|| panic!("no repository {name}: {:?} {:?}", app.list.items, texts(&app)));
+    let href = r["pulp_href"].as_str().unwrap().to_string();
+    let read = async |key: &str| c.get::<Value>(&href, &[]).await.unwrap()[key].clone();
+    assert_eq!((read("remote").await, read("retain_repo_versions").await), (remote.clone().into(), 2.into()));
+
+    run(&mut app, Act::Edit, r.clone());
+    fill(&mut app, &[("description", "edited")]);
+    settle_tasks(&mut app, &mut rx).await;
+    assert_eq!(read("description").await, "edited");
+
+    run(&mut app, Act::Delete, r);
+    settle(&mut app, &mut rx).await;
+    let (lines, typed) = yes(&mut app);
+    assert_eq!(typed.as_deref(), Some(name.as_str()), "{lines:?}");
+    assert!(lines[0].starts_with(&format!("Deletes repository {name} with all ")), "{lines:?}");
+    assert_eq!(lines[1], "No distribution serves it.");
+    settle_tasks(&mut app, &mut rx).await;
+    open_list(&mut app, &mut rx, sync, &name).await;
+    assert_eq!(row(&app, "name", &name), None, "the repository is gone");
+    cleanup(&c, &[&remote]).await;
+
+    // Pulp has no create or delete for a push repository, only the edit. Newer servers make a container repository
+    // on push, which the sync screen above handles.
+    let path = format!("{prefix}/p");
+    push(PULP1, 1, &path, "1");
+    let repo = pushed(&c, &path).await["repository"].as_str().unwrap().to_string();
+    if RepoKind::from_href(&repo) == Some(RepoKind::Push) {
+        open_list(&mut app, &mut rx, Kind::Container(ContainerScreen::Repos(RepoKind::Push)), &path).await;
+        let r = row(&app, "name", &path).unwrap_or_else(|| panic!("no push repository {path}: {:?}", app.list.items));
+        run(&mut app, Act::Edit, r);
+        fill(&mut app, &[("description", "pushed")]);
+        settle_tasks(&mut app, &mut rx).await;
+        assert_eq!(c.get::<Value>(&repo, &[]).await.unwrap()["description"], "pushed");
+    } else {
+        eprintln!("no push repository: this server makes container repositories on push");
+    }
+    open_list(&mut app, &mut rx, Kind::Container(ContainerScreen::Namespaces), &prefix).await;
+    let ns = row(&app, "name", &prefix).unwrap_or_else(|| panic!("no namespace {prefix}: {:?}", app.list.items));
+    cleanup(&c, &[ns["pulp_href"].as_str().unwrap()]).await;
+}

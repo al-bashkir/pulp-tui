@@ -209,7 +209,7 @@ fn cv_distribution_refusal(d: &Value, instead: &str) -> anyhow::Result<()> {
 }
 
 /// "  name (URL)" of each distribution that `serves` matches.
-fn served_by(ds: &[Distribution], serves: impl Fn(&Distribution) -> bool) -> Vec<String> {
+pub(super) fn served_by(ds: &[Distribution], serves: impl Fn(&Distribution) -> bool) -> Vec<String> {
     ds.iter().filter(|d| serves(d)).map(|d| format!("  {} ({})", d.name, d.base_url.as_deref().unwrap_or(&d.base_path))).collect()
 }
 
@@ -1125,7 +1125,7 @@ fn repo_form(t: RepoType, caps: Option<&Capabilities>, item: Option<&Value>, rem
 
 /// JSON body from a repository form; on edit only changed fields are sent.
 /// `remote` holds the remote's name (the caller sends its href), or null when cleared on edit.
-fn repo_body(f: &Form, edit: bool) -> Result<Value, String> {
+pub(super) fn repo_body(f: &Form, edit: bool) -> Result<Value, String> {
     let mut b = json!({});
     for fld in &f.fields {
         if edit && !fld.changed() {
@@ -1236,7 +1236,7 @@ async fn patch_repo(c: &PulpClient, href: &str, body: &Value, osv: Option<Option
 }
 
 /// The retention in `key` of `b` (an edit body, or a repository): pulpcore cleans up only for a value above 0.
-fn retain_keep(b: &Value, key: &str) -> Option<usize> {
+pub(super) fn retain_keep(b: &Value, key: &str) -> Option<usize> {
     b[key].as_u64().filter(|n| *n > 0).map(|n| n as usize)
 }
 
@@ -1316,7 +1316,13 @@ async fn confirm_new_checkpoint(ctx: &Ctx, t: RepoType, r: &Value, go: impl FnOn
 /// (`ops::protecting`) and the newest `keep` others, and deletes the rest. A distribution that the client cannot see
 /// (another type, no view permission) can only add versions to the result, never drop one.
 fn retain_deletes(versions: &[String], pubs: &[Publication], ds: &[Distribution], keep: usize) -> Vec<String> {
-    let mut free: Vec<&String> = versions.iter().filter(|v| ops::protecting(v, pubs, ds).is_empty()).collect();
+    retained_away(versions, |v| !ops::protecting(v, pubs, ds).is_empty(), keep)
+}
+
+/// Of `versions` (one repository), those that Pulp deletes on a retention of `keep`: it keeps the `protected` ones and
+/// the newest `keep` others. Newest first.
+pub(super) fn retained_away(versions: &[String], protected: impl Fn(&str) -> bool, keep: usize) -> Vec<String> {
+    let mut free: Vec<&String> = versions.iter().filter(|v| !protected(v)).collect();
     free.sort_by_key(|v| std::cmp::Reverse(version_number(v)));
     free.into_iter().skip(keep).cloned().collect()
 }

@@ -3,7 +3,9 @@
 use super::app::{Ctx, unavailable};
 use super::form::{PickItem, Source};
 use super::kinds::short;
-use crate::pulp::{Capabilities, RepoType};
+use super::kinds_container::ContainerPick;
+use crate::pulp::container::{DistKind, RepoKind};
+use crate::pulp::{Capabilities, Feature, RepoType};
 use anyhow::{anyhow, bail};
 use serde_json::Value;
 
@@ -51,8 +53,22 @@ fn plugin_specs(caps: &Capabilities, source: &Source) -> Option<Vec<Spec>> {
         Source::Remotes(t) => vec![(t.remotes(), NAME_HREF, "name", "name", "")],
         Source::SyncRemotes(t) => sync_remotes(caps, *t).into_iter().map(|(path, note)| (path, NAME_HREF, "name", "name", note)).collect(),
         Source::Distributions(t) => vec![(t.distributions(), NAME_HREF, "name", "name", "")],
+        Source::Container(p) => container_specs(caps, *p),
         _ => return None,
     })
+}
+
+/// The collections of a container picker, when the server has the plugin and the endpoint.
+fn container_specs(caps: &Capabilities, p: ContainerPick) -> Vec<Spec> {
+    let by_name = |path, note| (path, NAME_HREF, "name", "pulp_href", note);
+    let all = match p {
+        ContainerPick::Repos => {
+            vec![by_name(RepoKind::Sync.collection(), "container"), by_name(RepoKind::Push.collection(), "container push")]
+        }
+        ContainerPick::Remotes(k) => vec![by_name(k.collection(), "")],
+        ContainerPick::Distributions => vec![by_name(DistKind::Container.collection(), "")],
+    };
+    all.into_iter().filter(|s| caps.supports(Feature::Container) && caps.has_endpoint(s.0)).collect()
 }
 
 /// The collection of a source of pulpcore objects.
@@ -71,6 +87,7 @@ fn core_specs(source: &Source) -> Vec<Spec> {
         | Source::Remotes(_)
         | Source::SyncRemotes(_)
         | Source::Distributions(_)
+        | Source::Container(_)
         | Source::RoleObjects
         | Source::ContentViews => vec![],
     }
@@ -163,6 +180,26 @@ mod tests {
     use std::sync::Arc;
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn container_pickers_list_the_hrefs_of_their_collections() {
+        use crate::pulp::container::{DistKind, RemoteKind, RepoKind};
+        use crate::tui::kinds_container::ContainerPick as P;
+        let mut caps = Capabilities::default();
+        caps.versions.insert("container".into(), "2.30.1".into());
+        let repos = |k: RepoKind, note| (k.collection(), NAME_HREF, "name", "pulp_href", note);
+        assert_eq!(container_specs(&caps, P::Repos), [repos(RepoKind::Sync, "container"), repos(RepoKind::Push, "container push")]);
+        let remote = |k: RemoteKind| (k.collection(), NAME_HREF, "name", "pulp_href", "");
+        assert_eq!(container_specs(&caps, P::Remotes(RemoteKind::PullThrough)), [remote(RemoteKind::PullThrough)]);
+        let dist = (DistKind::Container.collection(), NAME_HREF, "name", "pulp_href", "");
+        assert_eq!(container_specs(&caps, P::Distributions), [dist]);
+        let source = Source::Container(P::Repos);
+        assert_eq!(plugin_specs(&caps, &source).map(|s| s.len()), Some(2));
+        assert!(core_specs(&source).is_empty());
+        assert!(plugin_specs(&caps, &Source::Repos(None)).unwrap().is_empty(), "no container repository reaches the Content View picker");
+        let none = Capabilities::default();
+        assert!([P::Repos, P::Remotes(RemoteKind::Container), P::Distributions].into_iter().all(|p| container_specs(&none, p).is_empty()));
+    }
 
     #[test]
     fn role_collection_maps_single_model() {

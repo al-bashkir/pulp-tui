@@ -19,6 +19,8 @@ pub enum Source {
     Distributions(RepoType),
     ContentGuards,
     SigningServices,
+    /// pulp_container objects; the value is the href.
+    Container(super::kinds_container::ContainerPick),
     Roles,
     Users,
     Groups,
