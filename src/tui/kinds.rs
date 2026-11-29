@@ -2,8 +2,10 @@
 
 use super::app::{Ctx, PAGE};
 use super::form::format_labels;
+use super::kinds_container::ContainerScreen;
 use crate::config::Config;
 use crate::filters::format_rules;
+use crate::pulp::container::{DistKind, RemoteKind, RepoKind};
 use crate::pulp::{Capabilities, Feature, RepoType, deb};
 use crate::store::{LIBRARY, Store};
 use anyhow::Result;
@@ -83,6 +85,8 @@ pub enum Kind {
     Logs {
         polls: bool,
     },
+    /// A pulp_container screen (`kinds_container`).
+    Container(ContainerScreen),
 }
 
 /// The Screens pane after Dashboard: (group, label, screen). Rows of a group are adjacent; "" has no header.
@@ -92,11 +96,13 @@ pub const NAV: &[(&str, &str, Kind)] = &[
     ("Content", "RPM Repositories", Kind::Repos(RepoType::Rpm, false)),
     ("Content", "File Repositories", Kind::Repos(RepoType::File, false)),
     ("Content", "Deb Repositories", Kind::Repos(RepoType::Deb, false)),
+    ("Content", "Container Repos", Kind::Container(ContainerScreen::Repos(RepoKind::Sync))),
     ("Content", "Remotes", Kind::Remotes(RepoType::Rpm, false)),
     ("Content", "Alt. Sources", Kind::Acs(RepoType::Rpm)),
     ("Content", "Versions", Kind::Versions(None)),
     ("Content", "Publications", Kind::Publications(RepoType::Rpm)),
     ("Content", "Distributions", Kind::Distributions(RepoType::Rpm)),
+    ("Content", "Namespaces", Kind::Container(ContainerScreen::Namespaces)),
     ("Content", "Content Guards", Kind::ContentGuards),
     ("Lifecycle", "Content Views", Kind::ContentViews),
     ("Lifecycle", "Environments", Kind::Environments),
@@ -116,7 +122,7 @@ pub const NAV: &[(&str, &str, Kind)] = &[
 ];
 
 /// API collection path, extra query and search parameter of a screen.
-type Source = (String, Vec<(&'static str, String)>, Option<&'static str>);
+pub(super) type Source = (String, Vec<(&'static str, String)>, Option<&'static str>);
 
 pub struct Col {
     pub title: &'static str,
@@ -124,7 +130,7 @@ pub struct Col {
     pub get: fn(&Value) -> String,
 }
 
-fn col(title: &'static str, width: u16, get: fn(&Value) -> String) -> Col {
+pub(super) fn col(title: &'static str, width: u16, get: fn(&Value) -> String) -> Col {
     Col { title, width, get }
 }
 
@@ -166,7 +172,7 @@ pub fn remote_type(t: RepoType, alt: bool) -> (String, &'static str, &'static st
     }
 }
 
-fn ts(v: &Value, k: &str) -> String {
+pub(super) fn ts(v: &Value, k: &str) -> String {
     s(v, k).chars().take(19).collect::<String>().replace('T', " ")
 }
 
@@ -498,6 +504,7 @@ impl Kind {
             Kind::Logs { polls } => {
                 format!("Logs (this session, UTC)  [t: show/hide task polling]{}", if *polls { " — polling shown" } else { "" })
             }
+            Kind::Container(c) => c.title(),
         }
     }
 
@@ -521,12 +528,14 @@ impl Kind {
                 | Kind::UserRoles { .. }
                 | Kind::GroupUsers { .. }
                 | Kind::GroupRoles { .. }
+                | Kind::Container(ContainerScreen::Content { .. })
         )
     }
 
     /// Precise message when the server lacks what this screen needs.
     pub fn unsupported(&self, caps: &Capabilities) -> Option<String> {
         let f = match self {
+            Kind::Container(c) => return c.unsupported(caps),
             Kind::Acs(t) if caps.supports(t.feature()) && !caps.has_endpoint(t.acs()) => {
                 return Some(format!("not supported by this server: {} alternate content sources ({})", t.label(), t.acs()));
             }
@@ -562,6 +571,10 @@ impl Kind {
 
     pub fn toggle(&self) -> Option<Kind> {
         Some(match self {
+            // The container kinds come after Deb, then the cycle goes back to RPM (`ContainerScreen::toggle`).
+            Kind::Remotes(RepoType::Deb, _) => Kind::Container(ContainerScreen::Remotes(RemoteKind::Container)),
+            Kind::Distributions(RepoType::Deb) => Kind::Container(ContainerScreen::Distributions(DistKind::Container)),
+            Kind::Container(c) => return c.toggle(),
             Kind::Repos(t, snapshots) => Kind::Repos(*t, !snapshots),
             // A plugin's second remote type comes right after its first.
             Kind::Remotes(t, false) if t.alt_remote().is_some() => Kind::Remotes(*t, true),
@@ -593,6 +606,7 @@ impl Kind {
     fn source(&self) -> Option<Source> {
         let name = Some("name__icontains");
         Some(match self {
+            Kind::Container(c) => c.source(),
             Kind::Repos(t, snapshots) => {
                 let mut q = vec![("ordering", "name".into())];
                 if !snapshots {
@@ -669,15 +683,8 @@ impl Kind {
                 col("user", 10, |v| s(v, "username")),
                 col("flags", 16, |v| s(v, "flags")),
             ],
-            Kind::Repos(..) => vec![
-                col("name", 30, |v| s(v, "name")),
-                col("latest", 7, |v| {
-                    v["latest_version_href"].as_str().and_then(|h| h.trim_end_matches('/').rsplit('/').next()).unwrap_or("").into()
-                }),
-                col("remote", 6, |v| if v["remote"].is_string() { "yes".into() } else { String::new() }),
-                col("retain", 6, |v| s(v, "retain_repo_versions")),
-                col("description", 30, |v| s(v, "description")),
-            ],
+            Kind::Repos(..) => repo_columns(),
+            Kind::Container(c) => c.columns(),
             // pulp_file Git remotes have no policy (always immediate).
             Kind::Remotes(RepoType::File, true) => {
                 vec![col("name", 28, |v| s(v, "name")), col("git ref", 14, |v| s(v, "git_ref")), col("url", 50, |v| masked_url(v, "url"))]
@@ -1010,6 +1017,7 @@ impl Kind {
             Kind::Artifacts => vec![RepairServer, Inspect],
             Kind::AccessPolicies => vec![ResetPolicy, Inspect],
             Kind::Workers | Kind::Logs { .. } => vec![Inspect],
+            Kind::Container(c) => c.actions(),
         }
     }
 
@@ -1025,6 +1033,10 @@ impl Kind {
         if RepoType::from_href(&s(item, "pulp_href")) != Some(RepoType::Rpm) {
             actions.retain(|a| *a != Scan);
         }
+        // A container version has no publication: nothing to publish, distribute, roll back to or restore here.
+        if matches!(self, Kind::Versions(_)) && RepoKind::from_href(&s(item, "pulp_href")).is_some() {
+            actions.retain(|a| matches!(a, Content | Compare | Repair | Delete | PruneOrphans | Inspect));
+        }
         if *self == Kind::ContentGuards && guard_type(&s(item, "pulp_href")) != "core/rbac" {
             actions.retain(|a| *a != GuardAccess);
         }
@@ -1034,6 +1046,19 @@ impl Kind {
         }
         actions
     }
+}
+
+/// The columns of a repositories list (RPM, File, Deb and container).
+pub(super) fn repo_columns() -> Vec<Col> {
+    vec![
+        col("name", 30, |v| s(v, "name")),
+        col("latest", 7, |v| {
+            v["latest_version_href"].as_str().and_then(|h| h.trim_end_matches('/').rsplit('/').next()).unwrap_or("").into()
+        }),
+        col("remote", 6, |v| if v["remote"].is_string() { "yes".into() } else { String::new() }),
+        col("retain", 6, |v| s(v, "retain_repo_versions")),
+        col("description", 30, |v| s(v, "description")),
+    ]
 }
 
 /// Whether Content Views action `a` applies to a view that is `composite` (repositories) or not (components).
@@ -1684,7 +1709,11 @@ mod tests {
         assert_eq!(uln.title(), "RPM ULN Remotes  [t: toggle type]");
         assert_eq!((k.source().unwrap().0, uln.source().unwrap().0), ("remotes/rpm/rpm/".into(), "remotes/rpm/uln/".into()));
         assert_eq!(uln.toggle(), Some(Kind::Remotes(RepoType::File, false)));
-        assert_eq!(Kind::Remotes(RepoType::Deb, false).toggle(), Some(k.clone()), "Deb has one remote type");
+        assert_eq!(
+            Kind::Remotes(RepoType::Deb, false).toggle(),
+            Some(Kind::Container(ContainerScreen::Remotes(RemoteKind::Container))),
+            "the cycle goes on to the container remotes"
+        );
         assert_eq!(uln.actions(), [Act::Create, Act::Edit, Act::Delete, Act::ObjectRoles, Act::Inspect]);
         assert!(Act::Create.mutates(&uln, false));
         let mut caps = Capabilities::default();

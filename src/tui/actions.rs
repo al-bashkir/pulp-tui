@@ -462,6 +462,7 @@ pub fn run(app: &mut App, act: Act, item: Value) {
         (Kind::Distributions(t), _) => distribution_action(app, *t, act, item),
         (Kind::Tasks | Kind::ServerTasks(_) | Kind::TaskGroups, _) => task_action(app, act, item),
         (Kind::ContentViews | Kind::CvVersions { .. } | Kind::Environments, _) => super::actions_cv::run(app, act, item),
+        (Kind::Container(c), _) => super::actions_container::run(app, c.clone(), act, item),
         _ => super::actions_admin::run(app, act, item),
     }
 }
@@ -2866,6 +2867,9 @@ async fn compare_versions(c: &PulpClient, caps: &Capabilities, t: RepoType, a: &
 
 fn version_action(app: &mut App, act: Act, item: Value) {
     let href = s(&item, "pulp_href");
+    if crate::pulp::container::RepoKind::from_href(&href).is_some() {
+        return super::actions_container::version_action(app, act, item);
+    }
     let Some(t) = RepoType::from_href(&href) else {
         app.error("only RPM, File and Deb repository versions are managed here");
         return;
@@ -4433,7 +4437,7 @@ fn dashboard_lines(app: &App, stat: &mut dyn FnMut(Stat) -> String) -> Vec<Strin
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -7115,7 +7119,7 @@ mod tests {
         assert_eq!(version_number("/p/r/1/versions/latest/"), 0, "not a version: sorts first");
     }
 
-    const API: &str = "/pulp/api/v3/";
+    pub(crate) const API: &str = "/pulp/api/v3/";
 
     /// An app connected to `server` as profile `lab`, with an in-memory store.
     /// Only this Pulp user (`op`, from `login/`) holds a role on the publication at `href`: one that pulp-tui made, so
@@ -7125,7 +7129,7 @@ mod tests {
         get(server, &format!("{href}list_roles/"), json!({ "roles": [{ "role": "owner", "users": ["op"], "groups": [] }] })).await;
     }
 
-    async fn connected(server: &wiremock::MockServer) -> (App, tokio::sync::mpsc::UnboundedReceiver<super::super::app::Msg>) {
+    pub(crate) async fn connected(server: &wiremock::MockServer) -> (App, tokio::sync::mpsc::UnboundedReceiver<super::super::app::Msg>) {
         // The app is on the Dashboard, which a finished task reloads; every Pulp answers status/.
         get(server, &format!("{API}status/"), json!({ "versions": [] })).await;
         let st = Arc::new(Store::open_in_memory().await.unwrap());
@@ -7149,13 +7153,13 @@ mod tests {
         caps
     }
 
-    async fn settle(app: &mut App, rx: &mut tokio::sync::mpsc::UnboundedReceiver<super::super::app::Msg>) {
+    pub(crate) async fn settle(app: &mut App, rx: &mut tokio::sync::mpsc::UnboundedReceiver<super::super::app::Msg>) {
         while !app.jobs.is_empty() {
             app.handle_msg(rx.recv().await.unwrap());
         }
     }
 
-    async fn get(server: &wiremock::MockServer, p: &str, body: Value) {
+    pub(crate) async fn get(server: &wiremock::MockServer, p: &str, body: Value) {
         use wiremock::matchers::{method, path};
         wiremock::Mock::given(method("GET"))
             .and(path(p))
@@ -7164,7 +7168,7 @@ mod tests {
             .await;
     }
 
-    fn page(results: Value) -> Value {
+    pub(crate) fn page(results: Value) -> Value {
         json!({ "count": results.as_array().map_or(0, Vec::len), "next": null, "results": results })
     }
 
@@ -9368,7 +9372,7 @@ mod tests {
     }
 
     /// The bodies of the requests with `verb` to `p`.
-    async fn bodies(server: &wiremock::MockServer, verb: &str, p: &str) -> Vec<Value> {
+    pub(crate) async fn bodies(server: &wiremock::MockServer, verb: &str, p: &str) -> Vec<Value> {
         let sent = server.received_requests().await.unwrap();
         sent.iter().filter(|r| r.method.as_str() == verb && r.url.path() == p).map(|r| r.body_json().unwrap_or(Value::Null)).collect()
     }
@@ -9698,18 +9702,18 @@ mod tests {
         assert_eq!(bodies(&server, "DELETE", &d).await.len(), 1);
     }
 
-    async fn answer(server: &wiremock::MockServer, verb: &str, p: &str, status: u16, body: Value) {
+    pub(crate) async fn answer(server: &wiremock::MockServer, verb: &str, p: &str, status: u16, body: Value) {
         use wiremock::matchers::{method, path};
         let r = wiremock::ResponseTemplate::new(status).set_body_json(body);
         wiremock::Mock::given(method(verb)).and(path(p)).respond_with(r).mount(server).await;
     }
 
-    fn set(f: &mut Form, k: &str, v: &str) {
+    pub(crate) fn set(f: &mut Form, k: &str, v: &str) {
         f.fields.iter_mut().find(|x| x.key == k).unwrap().value = v.into();
     }
 
     /// Set `values` in the open form and submit it; the form must take them.
-    fn fill_and_submit(app: &mut App, values: &[(&str, &str)]) {
+    pub(crate) fn fill_and_submit(app: &mut App, values: &[(&str, &str)]) {
         let Some(crate::tui::app::Modal::Form { mut form, mut submit }) = app.modal.take() else { panic!("no form") };
         values.iter().for_each(|(k, v)| set(&mut form, k, v));
         submit(app, &form).unwrap();

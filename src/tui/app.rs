@@ -3468,12 +3468,12 @@ mod tests {
             t.draw(|f| super::super::view::draw(f, app)).unwrap();
             t.backend().to_string()
         };
-        // 30 rows (26 screens, 4 headers) in 19 lines.
+        // 32 rows (28 screens, 4 headers) in 19 lines.
         let s = draw(&app);
-        assert!(s.contains("│ CONTENT ") && s.contains("│  File Repositories │") && s.contains("▼ 10 more"), "{s}");
+        assert!(s.contains("│ CONTENT ") && s.contains("│  File Repositories │") && s.contains("▼ 11 more"), "{s}");
         app.handle_key(ch('G'));
         let s = draw(&app);
-        assert!(s.contains("▶ Logs") && s.contains("│ SYSTEM ") && s.contains("▲ 10") && !s.contains("▼"), "{s}");
+        assert!(s.contains("▶ Logs") && s.contains("│ SYSTEM ") && s.contains("▲ 12") && !s.contains("▼"), "{s}");
     }
 
     #[tokio::test]
@@ -3491,7 +3491,7 @@ mod tests {
         app.handle_key(ch('k'));
         assert_eq!(app.nav, at("File Repositories"));
         app.handle_key(ch('j'));
-        assert_eq!(app.nav, at("Remotes"));
+        assert_eq!(app.nav, at("Container Repos"));
         // `.` shows it, and `x` on it shows it again.
         app.handle_key(ch('.'));
         app.handle_key(ch('k'));
