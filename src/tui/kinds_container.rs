@@ -145,8 +145,8 @@ impl ContainerScreen {
             C::Repos(RepoKind::Sync) => vec![Versions, Content, Create, Edit, Delete, ObjectRoles, Inspect],
             // Pulp makes a push repository on the first push and removes it with its distribution.
             C::Repos(RepoKind::Push) => vec![Versions, Content, Edit, ObjectRoles, Inspect],
-            C::Remotes(_) => vec![Create, Edit, Delete, ObjectRoles, Inspect],
-            C::Distributions(_) | C::Namespaces => vec![ObjectRoles, Inspect],
+            C::Remotes(_) | C::Distributions(_) => vec![Create, Edit, Delete, ObjectRoles, Inspect],
+            C::Namespaces => vec![ObjectRoles, Inspect],
             C::Content { .. } => vec![Inspect],
         }
     }

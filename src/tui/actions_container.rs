@@ -1,17 +1,18 @@
 //! pulp_container actions: the container screens and the container rows of the Versions screen.
 
 use super::actions::{
-    ap, caps, remote_fields, remote_policies, repo_body, retain_keep, retained_away, save_remote, served_by, submit, tuning_fields,
+    ap, caps, guard_options, read_guard_names, remote_fields, remote_policies, repo_body, retain_keep, retained_away, save_remote,
+    served_by, submit, tuning_fields, url_change_lines,
 };
 use super::app::{App, Ctx};
-use super::form::{Field, FieldKind, Form, Source, format_labels};
-use super::kinds::{Act, Kind, s};
+use super::form::{Field, FieldKind, Form, Source, format_labels, parse_labels};
+use super::kinds::{Act, Kind, s, short};
 use super::kinds_container::{ContainerPick, ContainerScreen};
-use crate::pulp::Capabilities;
 use crate::pulp::client::Page;
 use crate::pulp::container::{self, ContentKind, DistKind, RemoteKind, RepoKind};
 use crate::pulp::ops::version_number;
-use serde_json::Value;
+use crate::pulp::{Capabilities, PulpClient};
+use serde_json::{Value, json};
 
 pub fn run(app: &mut App, screen: ContainerScreen, act: Act, item: Value) {
     match (screen, act) {
@@ -23,6 +24,7 @@ pub fn run(app: &mut App, screen: ContainerScreen, act: Act, item: Value) {
         },
         (ContainerScreen::Repos(kind), act) => repo_action(app, kind, act, item),
         (ContainerScreen::Remotes(kind), act) => remote_action(app, kind, act, item),
+        (ContainerScreen::Distributions(kind), act) => dist_action(app, kind, act, item),
         _ => {}
     }
 }
@@ -217,6 +219,254 @@ async fn repo_delete_lines(ctx: &Ctx, href: &str, name: &str) -> anyhow::Result<
         lines.extend(users);
     }
     Ok(lines)
+}
+
+/// The Serve choices of the container distribution form.
+const MODES: [&str; 3] = ["repository (latest)", "one version", "none"];
+
+/// What a container distribution form binds the distribution to.
+enum Bind {
+    Nothing,
+    /// The latest version of the repository (href), also the later ones.
+    Latest(String),
+    /// Version `n` (`None`: the latest version now) of the repository (href).
+    Version(String, Option<i64>),
+}
+
+fn dist_action(app: &mut App, kind: DistKind, act: Act, item: Value) {
+    let (href, name) = (s(&item, "pulp_href"), s(&item, "name"));
+    match act {
+        Act::Create | Act::Edit => {
+            let edit = act == Act::Edit;
+            let form = dist_form(kind, caps(app).as_deref(), edit.then_some(&item));
+            app.form(form, move |app, f| {
+                let b = dist_body(f, edit)?;
+                let bind = if kind == DistKind::Container { dist_bind(f, edit)? } else { None };
+                let label = format!("{} distribution {}", if edit { "update" } else { "create" }, f.get("name"));
+                dist_save(app, kind, edit.then(|| (href.clone(), name.clone())), b, bind, guard_options(f), label);
+                Ok(())
+            });
+        }
+        Act::Delete => app.job(format!("impact of deleting distribution {name}"), move |ctx| async move {
+            let lines = dist_delete_lines(&ctx, kind, &href).await?;
+            ap(move |app| {
+                app.confirm_danger(format!("Delete distribution {name}"), lines, &name.clone(), move |app| {
+                    submit(app, format!("delete distribution {name}"), move |c| async move { Ok(c.delete(&href).await?) })
+                })
+            })
+        }),
+        _ => {}
+    }
+}
+
+/// Form of a distribution of `kind`; `item` is the distribution being edited (none on create). A field stays only when
+/// the server's schema has it; `labels` is `pulp_labels` and the binding fields make `repository` and
+/// `repository_version`, so they stay.
+fn dist_form(kind: DistKind, caps: Option<&Capabilities>, item: Option<&Value>) -> Form {
+    let v = item.cloned().unwrap_or(Value::Null);
+    let mut fields = vec![
+        Field::text("name", "Name").required().value(s(&v, "name")),
+        Field::text("base_path", "Base path").required().value(s(&v, "base_path")),
+    ];
+    match kind {
+        DistKind::Container => {
+            let mode = match (v["repository"].is_string(), v["repository_version"].is_string()) {
+                (false, true) => MODES[1],
+                (false, false) if item.is_some() => MODES[2],
+                _ => MODES[0],
+            };
+            fields.extend([
+                Field::new("mode", "Serve", FieldKind::Choice(MODES.map(String::from).to_vec())).value(mode),
+                Field::pick("repository", "Repository", Source::Container(ContainerPick::Repos))
+                    .help("required unless Serve = none; empty on edit = keep the binding"),
+                Field::new("number", "Version number", FieldKind::Number).help("one version: empty = latest version"),
+            ]);
+        }
+        DistKind::PullThrough => {
+            let remote =
+                Field::pick("remote", "Remote", Source::Container(ContainerPick::Remotes(RemoteKind::PullThrough))).value(s(&v, "remote"));
+            let made: Vec<&str> = v["distributions"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            let mut made_field = Field::pick("distributions", "Distributions", Source::Container(ContainerPick::Distributions))
+                .multi()
+                .value(made.join("\n"))
+                .help("the distributions of its pulls; Pulp deletes them with it");
+            if !made.is_empty() {
+                made_field.shown = format!("{} selected", made.len());
+            }
+            fields.extend([if item.is_none() { remote.required() } else { remote }, made_field]);
+        }
+    }
+    let flag = |k: &str, label: &str, help: &str| {
+        Field::new(k, label, FieldKind::Bool).value(if v[k] == true { "true" } else { "false" }).help(help)
+    };
+    fields.extend([
+        Field::pick("content_guard", "Content guard", Source::ContentGuards).value(s(&v, "content_guard")),
+        flag("private", "Private", "only users with the pull permission can pull"),
+        flag("hidden", "Hidden", "not listed by the content app"),
+        Field::text("description", "Description").value(s(&v, "description")),
+        Field::text("labels", "Labels (k=v,...)").value(format_labels(&v["pulp_labels"])),
+    ]);
+    let kept = |k: &str| matches!(k, "mode" | "repository" | "number" | "labels") || caps.is_none_or(|c| c.has_field(kind.schema(), k));
+    fields.retain(|f| kept(&f.key));
+    let title = if item.is_some() { format!("Edit distribution {}", s(&v, "name")) } else { format!("New {} distribution", kind.label()) };
+    Form::new(title, fields)
+}
+
+/// The request body of a distribution form without the binding: on edit only what changed (an emptied field null); on
+/// create the filled fields and the flags that are on (off is Pulp's default).
+fn dist_body(f: &Form, edit: bool) -> Result<Value, String> {
+    let mut b = json!({});
+    for fld in f.fields.iter().filter(|x| !edit || x.changed()) {
+        let (k, v) = (fld.key.as_str(), f.get(&fld.key));
+        match k {
+            "mode" | "repository" | "number" => {}
+            "labels" if edit || !v.is_empty() => b["pulp_labels"] = parse_labels(v)?,
+            "distributions" => b[k] = v.split('\n').filter(|x| !x.is_empty()).collect::<Vec<_>>().into(),
+            _ if fld.kind == FieldKind::Bool && (edit || v == "true") => b[k] = (v == "true").into(),
+            _ if fld.kind == FieldKind::Bool || v.is_empty() && !edit => {}
+            _ if v.is_empty() => b[k] = Value::Null,
+            "base_path" => b[k] = v.trim_matches('/').into(),
+            _ => b[k] = v.into(),
+        }
+    }
+    Ok(b)
+}
+
+/// What the container distribution form binds; `None`: the binding stays (an edit without a repository, or with an
+/// unchanged Serve = none). Pulp refuses one version of a push repository (HTTP 400): refused here before any request.
+fn dist_bind(f: &Form, edit: bool) -> Result<Option<Bind>, String> {
+    let (mode, repo) = (f.get("mode"), f.opt("repository").map(str::to_string));
+    Ok(Some(match repo {
+        _ if mode == MODES[2] && edit && !f.changed("mode") => return Ok(None),
+        _ if mode == MODES[2] => Bind::Nothing,
+        None if edit => return Ok(None),
+        None => return Err("Repository is required unless Serve = none".into()),
+        Some(h) if mode == MODES[0] => Bind::Latest(h),
+        Some(h) if RepoKind::from_href(&h) == Some(RepoKind::Push) => {
+            return Err("Pulp does not serve one version of a push repository: choose Serve = repository (latest)".into());
+        }
+        Some(h) => Bind::Version(h, f.number("number")),
+    }))
+}
+
+/// Set the binding fields of `bind` in the request body `b`: one of `repository` and `repository_version`, the other
+/// null.
+async fn set_binding(c: &PulpClient, bind: &Bind, b: &mut Value) -> anyhow::Result<()> {
+    let (repo, version) = match bind {
+        Bind::Nothing => (Value::Null, Value::Null),
+        Bind::Latest(h) => (h.as_str().into(), Value::Null),
+        Bind::Version(h, Some(n)) => (Value::Null, format!("{h}versions/{n}/").into()),
+        Bind::Version(h, None) => {
+            let r: Value = c.get(h, &[("fields", "latest_version_href".into())]).await?;
+            (Value::Null, r["latest_version_href"].clone())
+        }
+    };
+    b["repository"] = repo;
+    b["repository_version"] = version;
+    Ok(())
+}
+
+/// Save the distribution form: at once, or after the typed name when the edit of `current` (href, name) changes what
+/// pulls get (the binding, the base path, the content guard or the private flag).
+fn dist_save(
+    app: &mut App,
+    kind: DistKind,
+    current: Option<(String, String)>,
+    mut b: Value,
+    bind: Option<Bind>,
+    guards: Vec<(String, String)>,
+    label: String,
+) {
+    app.job(label.clone(), move |ctx| async move {
+        let c = &ctx.client;
+        if let Some(bind) = &bind {
+            set_binding(c, bind, &mut b).await?;
+        }
+        let pulls = bind.is_some() || ["base_path", "content_guard", "private"].iter().any(|k| b.get(k).is_some());
+        let confirm = match &current {
+            Some((href, name)) if pulls => Some((name.clone(), dist_edit_lines(c, kind, href, &b, bind.is_some(), guards).await?)),
+            _ => None,
+        };
+        let go = move |app: &mut App| {
+            submit(app, label, move |c| async move {
+                Ok(match current {
+                    Some((href, _)) => c.patch(&href, &b).await?,
+                    None => c.post(&c.api(kind.collection()), &b).await?,
+                })
+            })
+        };
+        ap(move |app| match confirm {
+            Some((name, lines)) => app.confirm_danger(format!("Edit distribution {name}"), lines, &name.clone(), go),
+            None => go(app),
+        })
+    });
+}
+
+/// What container distribution `d` (or the binding fields of a request body) serves.
+fn serves(d: &Value) -> String {
+    match (d["repository"].as_str(), d["repository_version"].as_str()) {
+        (Some(r), _) => format!("the latest version of repository {}", short(r)),
+        (_, Some(v)) => format!("one version, {}", short(v)),
+        _ => "nothing".into(),
+    }
+}
+
+/// The confirm lines of an edit of distribution `href` with the request body `b`: what it serves now and, when `bound`
+/// (`b` has the binding), after; then the base path, content guard and private flag now and after (those that `b`
+/// changes). `guards`: known guard names (href, name).
+async fn dist_edit_lines(
+    c: &PulpClient,
+    kind: DistKind,
+    href: &str,
+    b: &Value,
+    bound: bool,
+    mut guards: Vec<(String, String)>,
+) -> anyhow::Result<Vec<String>> {
+    let d: Value = c.get(href, &[]).await?;
+    read_guard_names(c, &d, b, &mut guards).await;
+    // A pull-through distribution has no registry path.
+    let path = d["registry_path"].as_str().or(d["base_path"].as_str()).unwrap_or_default();
+    let mut lines = vec![format!("Distribution {} ({path})", s(&d, "name"))];
+    if kind == DistKind::Container {
+        lines.push(format!("  now serves: {}", serves(&d)));
+    }
+    if bound {
+        lines.push(format!("  will serve: {}", serves(b)));
+    }
+    lines.extend(url_change_lines(&d, b, &guards));
+    if let Some(on) = b["private"].as_bool() {
+        let yes = |on: bool| if on { "yes" } else { "no" };
+        lines.push(format!("  private: {} -> {}", yes(d["private"] == true), yes(on)));
+    }
+    Ok(lines)
+}
+
+/// The confirm lines of a distribution delete: what Pulp deletes with it (read again: the list row may be old).
+async fn dist_delete_lines(ctx: &Ctx, kind: DistKind, href: &str) -> anyhow::Result<Vec<String>> {
+    let d: Value = ctx.client.get(href, &[]).await?;
+    let name = s(&d, "name");
+    Ok(match kind {
+        DistKind::Container => {
+            let gone = container::deleted_with(&ctx.client, &ctx.caps, &d).await?;
+            let also = gone.map(|g| match g.kind {
+                RepoKind::Push => format!("Pulp also deletes push repository {} with all its versions.", g.name),
+                RepoKind::Sync => {
+                    format!("Pulp also deletes repository {} with all its versions: no other distribution serves it.", g.name)
+                }
+            });
+            [format!("Delete distribution {name}. Pulls of {} fail after the delete.", s(&d, "registry_path"))]
+                .into_iter()
+                .chain(also)
+                .collect()
+        }
+        DistKind::PullThrough => {
+            // pulp_container: the distributions of its pulls go with it (`on_delete=CASCADE`), not through the
+            // distribution delete, so their repositories stay.
+            let n = d["distributions"].as_array().map_or(0, Vec::len);
+            let also = (n > 0).then(|| format!("Pulp also deletes the {n} distribution(s) it made; their repositories stay."));
+            [format!("Delete pull-through distribution {name}.")].into_iter().chain(also).collect()
+        }
+    })
 }
 
 /// An action on a container row of `Kind::Versions`.
@@ -524,5 +774,214 @@ mod tests {
         settle(&mut app, &mut rx).await;
         let Some(Modal::Confirm { lines, .. }) = app.modal.take() else { panic!("no confirm") };
         assert_eq!(lines, ["Delete remote mirror. Repository content and versions are not affected."]);
+    }
+
+    use crate::pulp::container::DistKind;
+    use crate::tui::kinds::s;
+
+    fn dists(k: DistKind) -> Kind {
+        Kind::Container(ContainerScreen::Distributions(k))
+    }
+
+    const SYNC: &str = "/pulp/api/v3/repositories/container/container/0190abcd-1234/";
+    const PUSH: &str = "/pulp/api/v3/repositories/container/container-push/0190cdef-5678/";
+
+    /// A container distribution `n` named `name` at base path `path` with the binding `bind`.
+    fn ctr_dist(n: u32, name: &str, path: &str, bind: serde_json::Value) -> serde_json::Value {
+        let mut d = json!({ "pulp_href": format!("{API}distributions/container/container/{n}/"), "name": name, "base_path": path,
+            "registry_path": format!("127.0.0.1:8080/{path}"), "repository": null, "repository_version": null,
+            "private": false, "hidden": false, "description": null, "pulp_labels": {} });
+        d.as_object_mut().unwrap().extend(bind.as_object().unwrap().clone());
+        d
+    }
+
+    #[tokio::test]
+    async fn container_distribution_delete_names_what_pulp_deletes_with_it() {
+        use wiremock::matchers::{method, path, query_param};
+        let server = wiremock::MockServer::start().await;
+        get(&server, SYNC, json!({ "name": "ns/web" })).await;
+        get(&server, PUSH, json!({ "name": "ns/p" })).await;
+        let serving = wiremock::ResponseTemplate::new(200).set_body_json(page(json!([{}])));
+        wiremock::Mock::given(method("GET"))
+            .and(path(format!("{API}distributions/container/container/")))
+            .and(query_param("repository", SYNC))
+            .respond_with(serving)
+            .mount(&server)
+            .await;
+        let pulls = |p: &str| format!("Delete distribution {p}. Pulls of 127.0.0.1:8080/{p} fail after the delete.");
+        for (d, also) in [
+            (
+                ctr_dist(1, "ns/web", "ns/web", json!({ "repository": SYNC })),
+                vec!["Pulp also deletes repository ns/web with all its versions: no other distribution serves it."],
+            ),
+            (
+                ctr_dist(2, "ns/p", "ns/p", json!({ "repository": PUSH })),
+                vec!["Pulp also deletes push repository ns/p with all its versions."],
+            ),
+            (ctr_dist(3, "ns/v1", "ns/v1", json!({ "repository_version": format!("{SYNC}versions/1/") })), vec![]),
+        ] {
+            let (href, name) = (s(&d, "pulp_href"), s(&d, "name"));
+            get(&server, &href, d.clone()).await;
+            answer(&server, "DELETE", &href, 202, json!({ "task": format!("{API}tasks/1/") })).await;
+            let (mut app, mut rx) = connected(&server).await;
+            app.list.kind = dists(DistKind::Container);
+            // The list row may be old: the confirm reads the distribution again.
+            actions::run(&mut app, Act::Delete, json!({ "pulp_href": href, "name": name }));
+            settle(&mut app, &mut rx).await;
+            let Some(Modal::Confirm { lines, typed, on_yes, .. }) = app.modal.take() else { panic!("no confirm: {name}") };
+            assert_eq!(lines, [vec![pulls(&name).as_str()], also].concat(), "{name}");
+            assert_eq!(typed.as_deref(), Some(name.as_str()));
+            assert!(bodies(&server, "DELETE", &href).await.is_empty(), "nothing is deleted before the typed name");
+            on_yes.unwrap()(&mut app);
+            settle(&mut app, &mut rx).await;
+            assert_eq!(bodies(&server, "DELETE", &href).await.len(), 1);
+            let repos = bodies(&server, "DELETE", SYNC).await.len() + bodies(&server, "DELETE", PUSH).await.len();
+            assert_eq!(repos, 0, "only the distribution: Pulp deletes the repository with it");
+        }
+    }
+
+    #[tokio::test]
+    async fn pull_through_distribution_delete_counts_what_it_made() {
+        let server = wiremock::MockServer::start().await;
+        let href = format!("{API}distributions/container/pull-through/1/");
+        let made = [format!("{API}distributions/container/container/1/"), format!("{API}distributions/container/container/2/")];
+        get(&server, &href, json!({ "pulp_href": href, "name": "hub", "base_path": "hub", "distributions": made })).await;
+        answer(&server, "DELETE", &href, 202, json!({ "task": format!("{API}tasks/1/") })).await;
+        let (mut app, mut rx) = connected(&server).await;
+        app.list.kind = dists(DistKind::PullThrough);
+        actions::run(&mut app, Act::Delete, json!({ "pulp_href": href, "name": "hub", "distributions": [] }));
+        settle(&mut app, &mut rx).await;
+        let Some(Modal::Confirm { lines, typed, on_yes, .. }) = app.modal.take() else { panic!("no confirm") };
+        assert_eq!(
+            lines,
+            ["Delete pull-through distribution hub.", "Pulp also deletes the 2 distribution(s) it made; their repositories stay."]
+        );
+        assert_eq!(typed.as_deref(), Some("hub"));
+        on_yes.unwrap()(&mut app);
+        settle(&mut app, &mut rx).await;
+        assert_eq!(bodies(&server, "DELETE", &href).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn one_version_of_a_push_repository_is_refused_in_the_form() {
+        use crate::tui::actions::tests::set;
+        let server = wiremock::MockServer::start().await;
+        let (mut app, _rx) = connected(&server).await;
+        app.list.kind = dists(DistKind::Container);
+        actions::run(&mut app, Act::Create, json!(null));
+        let Some(Modal::Form { mut form, mut submit }) = app.modal.take() else { panic!("no form") };
+        for (k, v) in [("name", "p"), ("base_path", "ns/p"), ("mode", "one version"), ("repository", PUSH)] {
+            set(&mut form, k, v);
+        }
+        assert_eq!(
+            submit(&mut app, &form).unwrap_err(),
+            "Pulp does not serve one version of a push repository: choose Serve = repository (latest)"
+        );
+        assert!(app.jobs.is_empty(), "refused before any request");
+    }
+
+    #[tokio::test]
+    async fn container_distribution_create_sends_the_binding() {
+        let server = wiremock::MockServer::start().await;
+        let c = format!("{API}distributions/container/container/");
+        answer(&server, "POST", &c, 202, json!({ "task": format!("{API}tasks/1/") })).await;
+        get(&server, SYNC, json!({ "latest_version_href": format!("{SYNC}versions/5/") })).await;
+        let (mut app, mut rx) = connected(&server).await;
+        app.list.kind = dists(DistKind::Container);
+        let v = |n: u32| format!("{SYNC}versions/{n}/");
+        // The flag of each case is set in the form too.
+        for (mode, number, flag, binding) in [
+            ("repository (latest)", "", "private", json!({ "repository": SYNC, "repository_version": null, "private": true })),
+            ("one version", "3", "hidden", json!({ "repository": null, "repository_version": v(3), "hidden": true })),
+            ("one version", "", "", json!({ "repository": null, "repository_version": v(5) })),
+            ("none", "", "", json!({ "repository": null, "repository_version": null })),
+        ] {
+            actions::run(&mut app, Act::Create, json!(null));
+            let mut values = vec![("name", "web"), ("base_path", "/ns/web/"), ("mode", mode), ("repository", SYNC), ("number", number)];
+            values.extend((!flag.is_empty()).then_some((flag, "true")));
+            fill_and_submit(&mut app, &values);
+            settle(&mut app, &mut rx).await;
+            let mut want = json!({ "name": "web", "base_path": "ns/web" });
+            want.as_object_mut().unwrap().extend(binding.as_object().unwrap().clone());
+            assert_eq!(bodies(&server, "POST", &c).await.pop(), Some(want), "{mode} {number}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_container_base_path_edit_needs_the_typed_name() {
+        let server = wiremock::MockServer::start().await;
+        let d = ctr_dist(1, "web", "ns/web", json!({ "repository": SYNC }));
+        let href = s(&d, "pulp_href");
+        get(&server, &href, d.clone()).await;
+        answer(&server, "PATCH", &href, 202, json!({ "task": format!("{API}tasks/1/") })).await;
+        let (mut app, mut rx) = connected(&server).await;
+        app.list.kind = dists(DistKind::Container);
+        let head = ["Distribution web (127.0.0.1:8080/ns/web)", "  now serves: the latest version of repository 0190abcd-1234"];
+        for (change, more, body) in [
+            (
+                vec![("base_path", "ns/www")],
+                vec!["  base path:   ns/web -> ns/www", "Clients of the old URL get HTTP 404 after the change."],
+                json!({ "base_path": "ns/www" }),
+            ),
+            (vec![("private", "true")], vec!["  private: no -> yes"], json!({ "private": true })),
+            (vec![("mode", "none")], vec!["  will serve: nothing"], json!({ "repository": null, "repository_version": null })),
+        ] {
+            actions::run(&mut app, Act::Edit, d.clone());
+            fill_and_submit(&mut app, &change);
+            settle(&mut app, &mut rx).await;
+            let Some(Modal::Confirm { lines, typed, on_yes, .. }) = app.modal.take() else { panic!("no confirm: {change:?}") };
+            assert_eq!(typed.as_deref(), Some("web"));
+            assert_eq!(lines, [head.to_vec(), more].concat(), "{change:?}");
+            let sent = bodies(&server, "PATCH", &href).await.len();
+            on_yes.unwrap()(&mut app);
+            settle(&mut app, &mut rx).await;
+            assert_eq!(bodies(&server, "PATCH", &href).await[sent..], [body], "{change:?}");
+        }
+        actions::run(&mut app, Act::Edit, d);
+        fill_and_submit(&mut app, &[("labels", "team=ops"), ("hidden", "true")]);
+        settle(&mut app, &mut rx).await;
+        assert!(app.modal.is_none(), "labels and hidden change no pull");
+        assert_eq!(bodies(&server, "PATCH", &href).await.last(), Some(&json!({ "hidden": true, "pulp_labels": { "team": "ops" } })));
+    }
+
+    #[test]
+    fn distribution_forms_follow_the_kind_and_the_schema() {
+        use super::dist_form;
+        let keys = |k, caps: Option<&Capabilities>, item: Option<&serde_json::Value>| {
+            dist_form(k, caps, item).fields.into_iter().map(|f| (f.key, f.required)).collect::<Vec<_>>()
+        };
+        let common = ["content_guard", "private", "hidden", "description", "labels"].map(|k| (k.to_string(), false));
+        let head = |more: &[(&str, bool)]| {
+            let mut v = vec![("name".to_string(), true), ("base_path".to_string(), true)];
+            v.extend(more.iter().map(|(k, r)| (k.to_string(), *r)));
+            v.extend(common.clone());
+            v
+        };
+        assert_eq!(keys(DistKind::Container, None, None), head(&[("mode", false), ("repository", false), ("number", false)]));
+        assert_eq!(keys(DistKind::PullThrough, None, None), head(&[("remote", true), ("distributions", false)]));
+        let hub = json!({ "name": "hub", "remote": "/r/1/", "distributions": ["/d/1/", "/d/2/"] });
+        assert_eq!(keys(DistKind::PullThrough, None, Some(&hub))[2], ("remote".to_string(), false), "required on create only");
+        let mut caps = Capabilities::default();
+        caps.schemas.insert("container.ContainerDistribution".into(), ["name", "base_path"].map(String::from).into());
+        let kept: Vec<String> = keys(DistKind::Container, Some(&caps), None).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(kept, ["name", "base_path", "mode", "repository", "number", "labels"]);
+        let form = dist_form(DistKind::PullThrough, None, Some(&hub));
+        assert_eq!(form.get("distributions"), "/d/1/\n/d/2/");
+    }
+
+    #[tokio::test]
+    async fn pull_through_distribution_create_sends_the_remote_and_its_distributions() {
+        let server = wiremock::MockServer::start().await;
+        let c = format!("{API}distributions/container/pull-through/");
+        answer(&server, "POST", &c, 202, json!({ "task": format!("{API}tasks/1/") })).await;
+        let (mut app, mut rx) = connected(&server).await;
+        app.list.kind = dists(DistKind::PullThrough);
+        actions::run(&mut app, Act::Create, json!(null));
+        fill_and_submit(&mut app, &[("name", "hub"), ("base_path", "hub"), ("remote", "/r/1/"), ("distributions", "/d/1/\n/d/2/")]);
+        settle(&mut app, &mut rx).await;
+        assert_eq!(
+            bodies(&server, "POST", &c).await,
+            [json!({ "name": "hub", "base_path": "hub", "remote": "/r/1/", "distributions": ["/d/1/", "/d/2/"] })]
+        );
     }
 }

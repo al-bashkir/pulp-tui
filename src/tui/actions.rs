@@ -3887,10 +3887,7 @@ fn distribution_form(app: &mut App, t: RepoType, current: Option<Value>) {
             owner_refusal(cv, &serve, f, &b, &owned_labels)?;
         }
         let label = format!("{} distribution {}", if edit { "update" } else { "create" }, f.get("name"));
-        // The guard names that the picker loaded (href, name), for the confirm.
-        let options = f.fields.iter().find(|x| x.key == "content_guard").and_then(|x| x.options.as_ref());
-        let guards = options.into_iter().flatten().map(|i| (i.value.clone(), i.label.clone())).collect();
-        distribution_save(app, t, edit.then(|| v.clone()), b, serve, guards, label);
+        distribution_save(app, t, edit.then(|| v.clone()), b, serve, guard_options(f), label);
         Ok(())
     });
 }
@@ -3959,16 +3956,7 @@ fn distribution_edit_confirm(
             Some((v, _, how)) => format!("{} ({how})", short(&v)),
             None => "nothing".into(),
         };
-        if b.get("content_guard").is_some() {
-            for h in [&d["content_guard"], &b["content_guard"]].into_iter().filter_map(Value::as_str) {
-                // A guard that cannot be read (no permission, gone) keeps its href in the line.
-                if !guards.iter().any(|g| g.0 == h)
-                    && let Ok(g) = c.get::<Value>(h, &[("fields", "name".into())]).await
-                {
-                    guards.push((h.into(), s(&g, "name")));
-                }
-            }
-        }
+        read_guard_names(c, &d, &b, &mut guards).await;
         let mut lines = vec![format!("Distribution {name} ({})", s(&d, "base_url")), format!("  now serves:  {now}")];
         lines.extend(will.map(|w| format!("  will serve:  {w}")));
         lines.extend(url_change_lines(&d, &b, &guards));
@@ -3976,9 +3964,31 @@ fn distribution_edit_confirm(
     });
 }
 
+/// The guard names that the picker of form `f` loaded (href, name), for the edit confirm.
+pub(super) fn guard_options(f: &Form) -> Vec<(String, String)> {
+    let options = f.fields.iter().find(|x| x.key == "content_guard").and_then(|x| x.options.as_ref());
+    options.into_iter().flatten().map(|i| (i.value.clone(), i.label.clone())).collect()
+}
+
+/// Add to `guards` (href, name) the names of the guards of distribution `d` now and after the request body `b`, when `b`
+/// changes the guard.
+pub(super) async fn read_guard_names(c: &PulpClient, d: &Value, b: &Value, guards: &mut Vec<(String, String)>) {
+    if b.get("content_guard").is_none() {
+        return;
+    }
+    for h in [&d["content_guard"], &b["content_guard"]].into_iter().filter_map(Value::as_str) {
+        // A guard that cannot be read (no permission, gone) keeps its href in the line.
+        if !guards.iter().any(|g| g.0 == h)
+            && let Ok(g) = c.get::<Value>(h, &[("fields", "name".into())]).await
+        {
+            guards.push((h.into(), s(&g, "name")));
+        }
+    }
+}
+
 /// The base path, content guard and checkpoint flag of distribution `d` now and after the request body `b` (those
 /// that `b` changes), each with what the clients of its URL get then; a guard by its name in `guards` (href, name).
-fn url_change_lines(d: &Value, b: &Value, guards: &[(String, String)]) -> Vec<String> {
+pub(super) fn url_change_lines(d: &Value, b: &Value, guards: &[(String, String)]) -> Vec<String> {
     let mut lines = vec![];
     if let Some(p) = b["base_path"].as_str() {
         lines.push(format!("  base path:   {} -> {p}", s(d, "base_path")));

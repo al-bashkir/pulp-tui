@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use pulp_tui::pulp::client::Page;
-use pulp_tui::pulp::container::{ContentKind, DistKind, RemoteKind, RepoKind};
+use pulp_tui::pulp::container::{self, ContentKind, DistKind, RemoteKind, RepoKind};
 use pulp_tui::pulp::{Feature, PulpClient};
 use pulp_tui::tui::actions::run;
 use pulp_tui::tui::app::{App, Modal, Msg, Screen};
@@ -205,6 +205,111 @@ async fn container_repositories_through_the_tui() {
         assert_eq!(c.get::<Value>(&repo, &[]).await.unwrap()["description"], "pushed");
     } else {
         eprintln!("no push repository: this server makes container repositories on push");
+    }
+    open_list(&mut app, &mut rx, Kind::Container(ContainerScreen::Namespaces), &prefix).await;
+    let ns = row(&app, "name", &prefix).unwrap_or_else(|| panic!("no namespace {prefix}: {:?}", app.list.items));
+    cleanup(&c, &[ns["pulp_href"].as_str().unwrap()]).await;
+}
+
+/// Whether repository `href` is gone (HTTP 404); any other error fails the test.
+async fn gone(c: &PulpClient, href: &str) -> bool {
+    match c.get::<Value>(href, &[]).await {
+        Ok(_) => false,
+        Err(e) if e.is_not_found() => true,
+        Err(e) => panic!("read {href}: {e}"),
+    }
+}
+
+/// Delete distribution row `d` of the open list through the TUI; returns the confirm lines.
+async fn delete_row(app: &mut App, rx: &mut UnboundedReceiver<Msg>, d: Value) -> Vec<String> {
+    let name = d["name"].as_str().unwrap().to_string();
+    run(app, Act::Delete, d);
+    settle(app, rx).await;
+    let (lines, typed) = yes(app);
+    assert_eq!(typed.as_deref(), Some(name.as_str()), "{lines:?}");
+    settle_tasks(app, rx).await;
+    lines
+}
+
+/// The delete confirm names a repository exactly when Pulp deletes it with the distribution: the repository of a push
+/// (a push repository on older servers, a container repository with one distribution on newer ones), and a container
+/// repository made by the API with a distribution made through the form (deleted only by newer servers).
+#[tokio::test]
+async fn distribution_delete_names_exactly_what_pulp_deletes() {
+    if !live_enabled() {
+        return;
+    }
+    let c = client();
+    let (mut app, mut rx) = app().await;
+    let caps = app.conn.as_ref().unwrap().caps.clone();
+    if !caps.supports(Feature::Container) {
+        eprintln!("skipping: the server has no pulp_container plugin");
+        return;
+    }
+    let prefix = unique("it-ctr-dist");
+    let screen = Kind::Container(ContainerScreen::Distributions(DistKind::Container));
+    let named = |lines: &[String]| lines.iter().any(|l| l.contains("Pulp also deletes"));
+
+    let path = format!("{prefix}/web");
+    push(PULP1, 1, &path, "1");
+    let repo = pushed(&c, &path).await["repository"].as_str().unwrap().to_string();
+    open_list(&mut app, &mut rx, screen.clone(), &path).await;
+    let d = row(&app, "name", &path).unwrap_or_else(|| panic!("no distribution {path}: {:?}", app.list.items));
+    if RepoKind::from_href(&repo) == Some(RepoKind::Push) {
+        run(&mut app, Act::Create, Value::Null);
+        let Some(Modal::Form { mut form, mut submit }) = app.modal.take() else { panic!("no form: {:?}", texts(&app)) };
+        for (k, v) in [
+            ("name", format!("{prefix}-v")),
+            ("base_path", format!("{prefix}/v")),
+            ("mode", "one version".into()),
+            ("repository", repo.clone()),
+        ] {
+            form.fields.iter_mut().find(|f| f.key == k).unwrap_or_else(|| panic!("no field {k}")).value = v;
+        }
+        let refused = submit(&mut app, &form).unwrap_err();
+        assert_eq!(refused, "Pulp does not serve one version of a push repository: choose Serve = repository (latest)");
+        assert!(app.jobs.is_empty(), "refused before any request");
+    } else {
+        eprintln!("skipping the one-version refusal: this server makes container repositories on push");
+    }
+    let lines = delete_row(&mut app, &mut rx, d).await;
+    assert_eq!(named(&lines), gone(&c, &repo).await, "{lines:?}");
+
+    let name = format!("{prefix}-s");
+    let sync = create(&c, RepoKind::Sync.collection(), serde_json::json!({ "name": name }), "/repositories/").await;
+    open_list(&mut app, &mut rx, screen.clone(), &name).await;
+    run(&mut app, Act::Create, Value::Null);
+    let base = format!("{prefix}/s");
+    fill(&mut app, &[("name", &name), ("base_path", &base), ("repository", &sync)]);
+    settle_tasks(&mut app, &mut rx).await;
+    open_list(&mut app, &mut rx, screen, &name).await;
+    let d = row(&app, "name", &name).unwrap_or_else(|| panic!("no distribution {name}: {:?} {:?}", app.list.items, texts(&app)));
+    assert!(d["registry_path"].as_str().unwrap().ends_with(&format!("/{base}")), "{d}");
+    assert_eq!(d["repository"], sync.as_str());
+    let lines = delete_row(&mut app, &mut rx, d).await;
+    assert_eq!(named(&lines), gone(&c, &sync).await, "{lines:?}");
+    assert_eq!(named(&lines), container::deletes_sole_repository(&caps), "{lines:?}");
+    cleanup(&c, &[&sync]).await;
+
+    if caps.has_endpoint(DistKind::PullThrough.collection()) && caps.has_endpoint(RemoteKind::PullThrough.collection()) {
+        let name = format!("{prefix}-pt");
+        let body = serde_json::json!({ "name": name, "url": upstream_from_downstream(), "policy": "on_demand" });
+        let remote = create(&c, RemoteKind::PullThrough.collection(), body, "/remotes/").await;
+        let screen = Kind::Container(ContainerScreen::Distributions(DistKind::PullThrough));
+        open_list(&mut app, &mut rx, screen.clone(), &name).await;
+        run(&mut app, Act::Create, Value::Null);
+        fill(&mut app, &[("name", &name), ("base_path", &format!("{prefix}/pt")), ("remote", &remote)]);
+        settle_tasks(&mut app, &mut rx).await;
+        open_list(&mut app, &mut rx, screen.clone(), &name).await;
+        let d = row(&app, "name", &name).unwrap_or_else(|| panic!("no distribution {name}: {:?} {:?}", app.list.items, texts(&app)));
+        assert_eq!(d["remote"], remote.as_str());
+        let lines = delete_row(&mut app, &mut rx, d).await;
+        assert_eq!(lines, [format!("Delete pull-through distribution {name}.")], "no pull yet: nothing else goes");
+        open_list(&mut app, &mut rx, screen, &name).await;
+        assert_eq!(row(&app, "name", &name), None, "the pull-through distribution is gone");
+        cleanup(&c, &[&remote]).await;
+    } else {
+        eprintln!("skipping the pull-through distribution: the server has no {}", DistKind::PullThrough.collection());
     }
     open_list(&mut app, &mut rx, Kind::Container(ContainerScreen::Namespaces), &prefix).await;
     let ns = row(&app, "name", &prefix).unwrap_or_else(|| panic!("no namespace {prefix}: {:?}", app.list.items));

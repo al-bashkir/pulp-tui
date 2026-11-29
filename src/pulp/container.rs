@@ -2,9 +2,11 @@
 //! A container family beside `RepoType`: the plugin has two repository kinds, two remote kinds and two
 //! distribution kinds, so it does not fit the one-collection-per-type shape of `RepoType`.
 
-use super::client::{PulpClient, Result};
+use super::Capabilities;
+use super::client::{Page, PulpClient, Result};
 use super::models::{ContentType, Distribution, text};
 use super::ops::repo_of_version;
+use serde_json::Value;
 
 /// Key of the plugin in the status `versions` list.
 pub const COMPONENT: &str = "container";
@@ -179,6 +181,42 @@ pub fn protecting<'a>(version: &str, latest: &str, ds: &'a [Distribution]) -> Ve
         }
     };
     ds.iter().filter_map(|d| reason(d).map(|why| (d, why))).collect()
+}
+
+/// OpenAPI path of the migrate action of a push repository: pulp_container has it together with the sole-repository
+/// cascade (2.30; Executor notes, cascade key).
+pub const PUSH_MIGRATE: &str = "{container_container_push_repository_href}migrate/";
+
+/// A repository that Pulp deletes together with a distribution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gone {
+    pub kind: RepoKind,
+    pub href: String,
+    pub name: String,
+}
+
+/// Whether the server deletes a container repository with its only distribution (Executor notes, cascade key).
+pub fn deletes_sole_repository(caps: &Capabilities) -> bool {
+    caps.has_endpoint(PUSH_MIGRATE)
+}
+
+/// What Pulp deletes with distribution `d` (pulp_container `repository_deleted_with_distribution`): its push repository;
+/// with `deletes_sole_repository`, also a container repository that no other distribution serves
+/// (`distributions/container/container/?repository=<href>` count <= 1). None when `d` serves a version or nothing.
+pub async fn deleted_with(c: &PulpClient, caps: &Capabilities, d: &Value) -> Result<Option<Gone>> {
+    let Some(repo) = d["repository"].as_str().and_then(Repo::parse) else { return Ok(None) };
+    if let Repo::Sync(r) = &repo {
+        if !deletes_sole_repository(caps) {
+            return Ok(None);
+        }
+        let q = [("repository", r.href().to_string()), ("fields", "pulp_href".into()), ("limit", "1".into())];
+        let serving: Page<Value> = c.list(&c.api(DistKind::Container.collection()), &q).await?;
+        if serving.count > 1 {
+            return Ok(None);
+        }
+    }
+    let r: Value = c.get(repo.href(), &[("fields", "name".into())]).await?;
+    Ok(Some(Gone { kind: repo.kind(), href: repo.href().into(), name: text(&r, "name") }))
 }
 
 /// Href of a `Sync` repository. Only `Repo::parse` makes one.

@@ -1949,3 +1949,37 @@ async fn cli_shows_control_characters_of_server_text_as_escapes() {
     assert!(out.status.success() && !raw(&out.stdout) && !raw(&out.stderr), "{text:?} {:?}", String::from_utf8_lossy(&out.stderr));
     assert!(text.contains(r"connected as adm\u001b[8min") && text.contains(r"3.63.0\u001b]0;V\u0007"), "{text:?}");
 }
+
+/// pulp_container `repository_deleted_with_distribution`: a distribution delete takes its push repository along, and on
+/// servers with the sole-repository cascade also a container repository that no other distribution serves. A version
+/// pin or no binding takes nothing.
+#[tokio::test]
+async fn the_only_distribution_of_a_container_repository_takes_it_along() {
+    use pulp_tui::pulp::container::{self, PUSH_MIGRATE, RepoKind};
+    let server = MockServer::start().await;
+    let push = format!("{API}repositories/container/container-push/1/");
+    let (sync, sync2) = (format!("{API}repositories/container/container/1/"), format!("{API}repositories/container/container/2/"));
+    serve_json(&server, &push, json!({ "name": "ns/p" })).await;
+    serve_json(&server, &sync, json!({ "name": "ns/web" })).await;
+    for (repo, n) in [(&sync, 1), (&sync2, 2)] {
+        Mock::given(method("GET"))
+            .and(path(format!("{API}distributions/container/container/")))
+            .and(query_param("repository", repo.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "count": n, "next": null, "results": [] })))
+            .mount(&server)
+            .await;
+    }
+    let c = client(&server, |_, _| {});
+    let dists = format!("{API}distributions/container/container/");
+    let (mut caps, mut caps_old) = (Capabilities::default(), Capabilities::default());
+    caps.load_openapi(&json!({ "paths": { &dists: {}, PUSH_MIGRATE: {} } }));
+    caps_old.load_openapi(&json!({ "paths": { &dists: {} } }));
+    let gone = async |caps: &Capabilities, d: Value| container::deleted_with(&c, caps, &d).await.unwrap().map(|g| (g.kind, g.name));
+    assert_eq!(gone(&caps, json!({ "repository": push })).await, Some((RepoKind::Push, "ns/p".into())));
+    assert_eq!(gone(&caps_old, json!({ "repository": push })).await, Some((RepoKind::Push, "ns/p".into())));
+    assert_eq!(gone(&caps, json!({ "repository": sync })).await, Some((RepoKind::Sync, "ns/web".into())));
+    assert_eq!(gone(&caps, json!({ "repository": sync2 })).await, None, "another distribution serves it");
+    assert_eq!(gone(&caps_old, json!({ "repository": sync })).await, None, "this server deletes only push repositories");
+    assert_eq!(gone(&caps, json!({ "repository": null, "repository_version": format!("{push}versions/1/") })).await, None);
+    assert_eq!(gone(&caps, json!({ "repository": null, "repository_version": null })).await, None);
+}
