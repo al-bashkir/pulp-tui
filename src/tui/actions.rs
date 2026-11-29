@@ -4,10 +4,11 @@
 use super::app::{App, Apply, Ctx, Level, Screen, item_key};
 use super::form::{Field, FieldKind, Form, Source, format_labels, parse_labels};
 use super::kinds::{Act, Kind, s, short};
+use super::kinds_container::ContainerScreen;
 use crate::config::{AuthMethod, Database, LOCAL_DATABASE, Profile};
 use crate::filters::{FilterRule, Selector, filter_help, parse_rules};
 use crate::pulp::client::Page;
-use crate::pulp::models::{Distribution, Publication, RepoVersion, TASK_FINAL_STATES, Task, TaskGroup};
+use crate::pulp::models::{ContentType, Distribution, Publication, RepoVersion, TASK_FINAL_STATES, Task, TaskGroup};
 use crate::pulp::ops::{self, repo_of_version, version_number};
 use crate::pulp::{Capabilities, Feature, Mutation, PulpClient, PulpError, RepoType, deb, file, rpm};
 use crate::store::Store;
@@ -51,7 +52,7 @@ fn submitted(app: &mut App, m: Mutation, label: &str) {
 }
 
 /// `submitted`, then wait for the task in a second job and give the finished task to `done`.
-fn follow(app: &mut App, m: Mutation, label: String, done: impl FnOnce(&mut App, Task) + Send + 'static) {
+pub(super) fn follow(app: &mut App, m: Mutation, label: String, done: impl FnOnce(&mut App, Task) + Send + 'static) {
     let Mutation::Task(h) = &m else { return submitted(app, m, &label) };
     let h = h.clone();
     submitted(app, m, &label);
@@ -134,14 +135,21 @@ fn content_removed(app: &mut App, old: &str, n: usize, made: &[Option<String>]) 
 
 /// A task made version `new` of the repository of `old`: a Content screen that still shows `old` moves to it. The
 /// notice starts with `what`.
-fn show_new_version(app: &mut App, old: &str, new: String, what: &str) {
+pub(super) fn show_new_version(app: &mut App, old: &str, new: String, what: &str) {
     let v = version_number(&new);
-    match &app.screen {
-        Screen::List(Kind::Content { version, ctype }) if version == old => {
-            app.replace(Kind::Content { version: new, ctype: *ctype });
+    let moved = match &app.screen {
+        Screen::List(Kind::Content { version, ctype }) if version == old => Some(Kind::Content { version: new.clone(), ctype: *ctype }),
+        Screen::List(Kind::Container(ContainerScreen::Content { version, kind })) if version == old => {
+            Some(Kind::Container(ContainerScreen::Content { version: new.clone(), kind: *kind }))
+        }
+        _ => None,
+    };
+    match moved {
+        Some(k) => {
+            app.replace(k);
             app.ok(format!("{what}: now showing version {v}"));
         }
-        _ => app.ok(format!("{what}: new version {v}")),
+        None => app.ok(format!("{what}: new version {v}")),
     }
 }
 
@@ -209,7 +217,7 @@ fn cv_distribution_refusal(d: &Value, instead: &str) -> anyhow::Result<()> {
 }
 
 /// "  name (URL)" of each distribution that `serves` matches.
-fn served_by(ds: &[Distribution], serves: impl Fn(&Distribution) -> bool) -> Vec<String> {
+pub(super) fn served_by(ds: &[Distribution], serves: impl Fn(&Distribution) -> bool) -> Vec<String> {
     ds.iter().filter(|d| serves(d)).map(|d| format!("  {} ({})", d.name, d.base_url.as_deref().unwrap_or(&d.base_path))).collect()
 }
 
@@ -363,17 +371,26 @@ fn mirror_lines(goes: &[String], complete: bool, files: &[String], gits: &[Strin
 /// versions that no distribution serves (`protected_versions`) and deletes the others. The retention when the next
 /// `versions` new versions make Pulp delete the current version of the repository `r`: retention `versions` or less
 /// and no distribution serves it.
-async fn latest_goes(ctx: &Ctx, r: &Value, versions: usize) -> anyhow::Result<Option<u64>> {
+pub(super) async fn latest_goes(ctx: &Ctx, r: &Value, versions: usize) -> anyhow::Result<Option<u64>> {
     // Version 0 is empty: its delete loses no content.
     let latest = r["latest_version_href"].as_str().filter(|v| version_number(v) > 0);
     let retain = r["retain_repo_versions"].as_u64().filter(|k| *k as usize <= versions);
     let (Some(v), Some(k)) = (latest, retain) else { return Ok(None) };
-    let t = RepoType::from_href(v).ok_or_else(|| anyhow!("unknown repository type: {v}"))?;
-    Ok(ops::version_protection(&ctx.client, &ctx.caps, t, v).await?.1.is_empty().then_some(k))
+    Ok(protectors(ctx, v).await?.is_empty().then_some(k))
+}
+
+/// The distributions that protect `version`: `ops::version_protection` for a `RepoType`, `container::version_protection`
+/// for a container version.
+pub(super) async fn protectors(ctx: &Ctx, version: &str) -> anyhow::Result<Vec<(Distribution, &'static str)>> {
+    if crate::pulp::container::RepoKind::from_href(version).is_some() {
+        return Ok(crate::pulp::container::version_protection(&ctx.client, version).await?);
+    }
+    let t = RepoType::from_href(version).ok_or_else(|| anyhow!("unknown repository type: {version}"))?;
+    Ok(ops::version_protection(&ctx.client, &ctx.caps, t, version).await?.1)
 }
 
 /// The confirm lines when the next `retain` new versions make Pulp delete the current version of `names` (`latest_goes`).
-fn goes_lines(names: &str, retain: u64, what: &str) -> Vec<String> {
+pub(super) fn goes_lines(names: &str, retain: u64, what: &str) -> Vec<String> {
     let after = if retain == 1 { "the new version".to_string() } else { format!("{retain} new versions") };
     vec![
         format!(
@@ -462,6 +479,7 @@ pub fn run(app: &mut App, act: Act, item: Value) {
         (Kind::Distributions(t), _) => distribution_action(app, *t, act, item),
         (Kind::Tasks | Kind::ServerTasks(_) | Kind::TaskGroups, _) => task_action(app, act, item),
         (Kind::ContentViews | Kind::CvVersions { .. } | Kind::Environments, _) => super::actions_cv::run(app, act, item),
+        (Kind::Container(c), _) => super::actions_container::run(app, c.clone(), act, item),
         _ => super::actions_admin::run(app, act, item),
     }
 }
@@ -1124,7 +1142,7 @@ fn repo_form(t: RepoType, caps: Option<&Capabilities>, item: Option<&Value>, rem
 
 /// JSON body from a repository form; on edit only changed fields are sent.
 /// `remote` holds the remote's name (the caller sends its href), or null when cleared on edit.
-fn repo_body(f: &Form, edit: bool) -> Result<Value, String> {
+pub(super) fn repo_body(f: &Form, edit: bool) -> Result<Value, String> {
     let mut b = json!({});
     for fld in &f.fields {
         if edit && !fld.changed() {
@@ -1235,7 +1253,7 @@ async fn patch_repo(c: &PulpClient, href: &str, body: &Value, osv: Option<Option
 }
 
 /// The retention in `key` of `b` (an edit body, or a repository): pulpcore cleans up only for a value above 0.
-fn retain_keep(b: &Value, key: &str) -> Option<usize> {
+pub(super) fn retain_keep(b: &Value, key: &str) -> Option<usize> {
     b[key].as_u64().filter(|n| *n > 0).map(|n| n as usize)
 }
 
@@ -1315,7 +1333,13 @@ async fn confirm_new_checkpoint(ctx: &Ctx, t: RepoType, r: &Value, go: impl FnOn
 /// (`ops::protecting`) and the newest `keep` others, and deletes the rest. A distribution that the client cannot see
 /// (another type, no view permission) can only add versions to the result, never drop one.
 fn retain_deletes(versions: &[String], pubs: &[Publication], ds: &[Distribution], keep: usize) -> Vec<String> {
-    let mut free: Vec<&String> = versions.iter().filter(|v| ops::protecting(v, pubs, ds).is_empty()).collect();
+    retained_away(versions, |v| !ops::protecting(v, pubs, ds).is_empty(), keep)
+}
+
+/// Of `versions` (one repository), those that Pulp deletes on a retention of `keep`: it keeps the `protected` ones and
+/// the newest `keep` others. Newest first.
+pub(super) fn retained_away(versions: &[String], protected: impl Fn(&str) -> bool, keep: usize) -> Vec<String> {
+    let mut free: Vec<&String> = versions.iter().filter(|v| !protected(v)).collect();
     free.sort_by_key(|v| std::cmp::Reverse(version_number(v)));
     free.into_iter().skip(keep).cloned().collect()
 }
@@ -1664,7 +1688,7 @@ fn repo_delete(app: &mut App, t: RepoType, href: String, name: String) {
     });
 }
 
-fn sync_history(app: &mut App, href: String, name: String) {
+pub(super) fn sync_history(app: &mut App, href: String, name: String) {
     app.job(format!("sync history {name}"), move |ctx| async move {
         let c = &ctx.client;
         let q = [
@@ -2488,10 +2512,61 @@ async fn follow_repository(
 // ---- remotes -------------------------------------------------------------------------
 
 /// Help of a remote field whose value the edit form cannot show (write-only, or a file path).
-const WRITE_ONLY: &str = "empty = unchanged, - = clear";
+pub(super) const WRITE_ONLY: &str = "empty = unchanged, - = clear";
 
 /// URL schemes of Pulp's downloaders. Pulp checks a file:// path against its ALLOWED_IMPORT_PATHS.
-const WEB: &[&str] = &["http", "https", "file"];
+pub(super) const WEB: &[&str] = &["http", "https", "file"];
+
+/// Download policies of a remote type: the server's, else the three that every plugin has.
+pub(super) fn remote_policies(caps: Option<&Capabilities>, schema: &str) -> Vec<String> {
+    caps.and_then(|c| c.field_enum(schema, "policy").map(|e| e.to_vec()))
+        .unwrap_or_else(|| vec!["immediate".into(), "on_demand".into(), "streamed".into()])
+}
+
+/// The fields every remote has, name to labels, in form order; `v` is the remote being edited (`Null` on create).
+pub(super) fn remote_fields(v: &Value, url_help: &str, policies: Vec<String>) -> Vec<Field> {
+    let edit = !v.is_null();
+    let write_only = if edit { WRITE_ONLY } else { "" };
+    // A new remote starts with `immediate`; a type that takes other policies only (pull-through) with its first.
+    let start =
+        if edit { s(v, "policy") } else { policies.iter().find(|p| *p == "immediate").or(policies.first()).cloned().unwrap_or_default() };
+    vec![
+        Field::text("name", "Name").required().value(s(v, "name")),
+        Field::text("url", "URL").required().value(s(v, "url")).help(url_help),
+        Field::new("policy", "Download policy", FieldKind::Choice(policies)).value(start),
+        Field::new("tls_validation", "Validate TLS", FieldKind::Bool).value(if v["tls_validation"] == false { "false" } else { "true" }),
+        Field::text("ca_cert", "CA cert (PEM file path)").help(write_only),
+        Field::text("client_cert", "Client cert (PEM file path)").help(write_only),
+        Field::text("client_key", "Client key (PEM file path)").help(write_only),
+        Field::text("username", "Username").help(write_only),
+        Field::new("password", "Password", FieldKind::Secret).help(write_only),
+        Field::text("proxy_url", "Proxy URL").value(s(v, "proxy_url")),
+        Field::text("proxy_username", "Proxy username").help(write_only),
+        Field::new("proxy_password", "Proxy password", FieldKind::Secret).help(write_only),
+        Field::new("download_concurrency", "Download concurrency", FieldKind::Number).value(s(v, "download_concurrency")),
+        Field::new("rate_limit", "Rate limit (req/s)", FieldKind::Number).value(s(v, "rate_limit")),
+        Field::text("labels", "Labels (k=v,...)").value(format_labels(&v["pulp_labels"])),
+    ]
+}
+
+/// The tuning fields of a remote: four timeouts, retries and headers (a server may lack some).
+pub(super) fn tuning_fields(v: &Value) -> [Field; 6] {
+    // Floats on the server: shown as stored (3600.0 as `3600`, 2.5 as `2.5`).
+    let secs = |k: &str, label: &str, help: &str| {
+        let f = Field::new(k, label, FieldKind::Decimal).value(v[k].as_f64().map(|x| x.to_string()).unwrap_or_default());
+        f.help(help)
+    };
+    let headers = if v.is_null() { "Name: value; Name: value" } else { "Name: value; ...; empty = unchanged, - = clear" };
+    [
+        secs("total_timeout", "Total timeout (s)", "seconds one download may take (large packages need more); empty = server default"),
+        secs("connect_timeout", "Connect timeout (s)", "seconds; empty = server default"),
+        secs("sock_connect_timeout", "Socket connect timeout (s)", "seconds; empty = server default"),
+        secs("sock_read_timeout", "Socket read timeout (s)", "seconds; empty = server default"),
+        Field::new("max_retries", "Max retries", FieldKind::Number).value(s(v, "max_retries")).help("empty = server default (3)"),
+        // Readable on the server, but it can hold an Authorization token: never shown, as the password.
+        Field::new("headers", "Headers", FieldKind::Secret).help(headers),
+    ]
+}
 
 /// Help and accepted schemes of the URL of a remote (`alt`: the plugin's second remote type).
 fn remote_url(t: RepoType, alt: bool) -> (&'static str, &'static [&'static str]) {
@@ -2510,21 +2585,6 @@ fn remote_url(t: RepoType, alt: bool) -> (&'static str, &'static [&'static str])
 fn remote_extra_fields(t: RepoType, alt: bool, caps: Option<&Capabilities>, v: &Value) -> Vec<Field> {
     let has = |f: &str| caps.is_none_or(|c| c.has_field(super::kinds::remote_type(t, alt).2, f));
     let write_only = if v.is_null() { "" } else { WRITE_ONLY };
-    // Floats on the server: shown as stored (3600.0 as `3600`, 2.5 as `2.5`).
-    let secs = |k: &str, label: &str, help: &str| {
-        let f = Field::new(k, label, FieldKind::Decimal).value(v[k].as_f64().map(|x| x.to_string()).unwrap_or_default());
-        f.help(help)
-    };
-    let headers = if v.is_null() { "Name: value; Name: value" } else { "Name: value; ...; empty = unchanged, - = clear" };
-    let common = [
-        secs("total_timeout", "Total timeout (s)", "seconds one download may take (large packages need more); empty = server default"),
-        secs("connect_timeout", "Connect timeout (s)", "seconds; empty = server default"),
-        secs("sock_connect_timeout", "Socket connect timeout (s)", "seconds; empty = server default"),
-        secs("sock_read_timeout", "Socket read timeout (s)", "seconds; empty = server default"),
-        Field::new("max_retries", "Max retries", FieldKind::Number).value(s(v, "max_retries")).help("empty = server default (3)"),
-        // Readable on the server, but it can hold an Authorization token: never shown, as the password.
-        Field::new("headers", "Headers", FieldKind::Secret).help(headers),
-    ];
     let mut fields: Vec<Field> = match (t, alt) {
         (RepoType::Rpm, true) => {
             let f = Field::text("uln_server_base_url", "ULN server base URL").value(s(v, "uln_server_base_url"));
@@ -2563,7 +2623,7 @@ fn remote_extra_fields(t: RepoType, alt: bool, caps: Option<&Capabilities>, v: &
             all.into_iter().filter(|f| has(&f.key)).collect()
         }
     };
-    fields.extend(common.into_iter().filter(|f| has(&f.key)));
+    fields.extend(tuning_fields(v).into_iter().filter(|f| has(&f.key)));
     fields
 }
 
@@ -2585,7 +2645,7 @@ fn parse_headers(v: &str) -> Result<Value, String> {
 }
 
 /// JSON body from a remote form whose URL takes `schemes`, and the (field, file path) pairs whose file content goes into it.
-fn remote_body(f: &Form, edit: bool, schemes: &[&str]) -> Result<(Value, Vec<(String, String)>), String> {
+pub(super) fn remote_body(f: &Form, edit: bool, schemes: &[&str]) -> Result<(Value, Vec<(String, String)>), String> {
     let mut b = json!({});
     let mut files = vec![];
     for fld in &f.fields {
@@ -2606,7 +2666,8 @@ fn remote_body(f: &Form, edit: bool, schemes: &[&str]) -> Result<(Value, Vec<(St
             ("headers", _) => b["headers"] = parse_headers(&val).map_err(|e| format!("{}: {e}", fld.label))?,
             // pulp_file: not nullable, default HEAD.
             ("git_ref", _) if val.is_empty() => b["git_ref"] = "HEAD".into(),
-            ("excluded_package_metadata_fields", _) => {
+            // A comma list: empty on an edit is `[]`, which clears it.
+            ("excluded_package_metadata_fields" | "includes" | "excludes" | "include_tags" | "exclude_tags", _) => {
                 b[fld.key.as_str()] = val.split(',').map(str::trim).filter(|x| !x.is_empty()).collect::<Vec<_>>().into()
             }
             // The server accepts null for all of them (allow_null).
@@ -2641,6 +2702,25 @@ pub(super) fn url_with_scheme(u: &str, schemes: &[&str]) -> Result<url::Url, Str
     Ok(url)
 }
 
+/// Validates a remote form and sends it: PATCH `href` on edit, POST to `collection` on create.
+pub(super) fn save_remote(
+    app: &mut App,
+    f: &Form,
+    edit: bool,
+    href: String,
+    collection: &'static str,
+    schemes: &'static [&'static str],
+) -> Result<(), String> {
+    let (mut b, files) = remote_body(f, edit, schemes)?;
+    submit(app, format!("{} remote {}", if edit { "update" } else { "create" }, f.get("name")), move |c| async move {
+        for (k, path) in files {
+            b[k.as_str()] = tokio::fs::read_to_string(&path).await.with_context(|| format!("read {path}"))?.into();
+        }
+        Ok(if edit { c.patch(&href, &b).await? } else { c.post(&c.api(collection), &b).await? })
+    });
+    Ok(())
+}
+
 /// Actions of `Kind::Remotes(t, alt)`.
 fn remote_action(app: &mut App, t: RepoType, alt: bool, act: Act, item: Value) {
     let href = s(&item, "pulp_href");
@@ -2652,36 +2732,7 @@ fn remote_action(app: &mut App, t: RepoType, alt: bool, act: Act, item: Value) {
             let edit = act == Act::Edit;
             let v = if edit { item.clone() } else { Value::Null };
             let caps = caps(app);
-            let write_only = if edit { WRITE_ONLY } else { "" };
-            let policies = caps
-                .as_ref()
-                .and_then(|c| c.field_enum(schema, "policy").map(|e| e.to_vec()))
-                .unwrap_or_else(|| vec!["immediate".into(), "on_demand".into(), "streamed".into()]);
-            let mut fields = vec![
-                Field::text("name", "Name").required().value(s(&v, "name")),
-                Field::text("url", "URL").required().value(s(&v, "url")).help(url_help),
-                Field::new("policy", "Download policy", FieldKind::Choice(policies)).value(if edit {
-                    s(&v, "policy")
-                } else {
-                    "immediate".into()
-                }),
-                Field::new("tls_validation", "Validate TLS", FieldKind::Bool).value(if v["tls_validation"] == false {
-                    "false"
-                } else {
-                    "true"
-                }),
-                Field::text("ca_cert", "CA cert (PEM file path)").help(write_only),
-                Field::text("client_cert", "Client cert (PEM file path)").help(write_only),
-                Field::text("client_key", "Client key (PEM file path)").help(write_only),
-                Field::text("username", "Username").help(write_only),
-                Field::new("password", "Password", FieldKind::Secret).help(write_only),
-                Field::text("proxy_url", "Proxy URL").value(s(&v, "proxy_url")),
-                Field::text("proxy_username", "Proxy username").help(write_only),
-                Field::new("proxy_password", "Proxy password", FieldKind::Secret).help(write_only),
-                Field::new("download_concurrency", "Download concurrency", FieldKind::Number).value(s(&v, "download_concurrency")),
-                Field::new("rate_limit", "Rate limit (req/s)", FieldKind::Number).value(s(&v, "rate_limit")),
-                Field::text("labels", "Labels (k=v,...)").value(format_labels(&v["pulp_labels"])),
-            ];
+            let mut fields = remote_fields(&v, url_help, remote_policies(caps.as_deref(), schema));
             fields.extend(remote_extra_fields(t, alt, caps.as_deref(), &v));
             // Only the fields of the type's schema (pulp_file Git has no policy); `labels` is `pulp_labels`.
             fields.retain(|f| f.key == "labels" || caps.as_deref().is_none_or(|c| c.has_field(schema, &f.key)));
@@ -2690,17 +2741,7 @@ fn remote_action(app: &mut App, t: RepoType, alt: bool, act: Act, item: Value) {
                 fields.iter_mut().filter(|f| matches!(f.key.as_str(), "username" | "password")).for_each(|f| f.required = true);
             }
             let form = Form::new(if edit { format!("Edit remote {name}") } else { format!("New {label} remote") }, fields);
-            app.form(form, move |app, f| {
-                let (mut b, files) = remote_body(f, edit, schemes)?;
-                let href = href.clone();
-                submit(app, format!("{} remote {}", if edit { "update" } else { "create" }, f.get("name")), move |c| async move {
-                    for (k, path) in files {
-                        b[k.as_str()] = tokio::fs::read_to_string(&path).await.with_context(|| format!("read {path}"))?.into();
-                    }
-                    Ok(if edit { c.patch(&href, &b).await? } else { c.post(&c.api(path), &b).await? })
-                });
-                Ok(())
-            });
+            app.form(form, move |app, f| save_remote(app, f, edit, href.clone(), path, schemes));
         }
         Act::Delete => app.job(format!("impact of deleting remote {name}"), move |ctx| async move {
             let (lines, acs) = remote_delete_impact(&ctx, t, alt, &href, &name).await?;
@@ -2845,11 +2886,11 @@ fn acs_edit(app: &mut App, t: RepoType, edit: bool, item: Value) {
 /// The units added, removed and changed (same key, other unit) from version `a` to `b`, with a warning for a
 /// version of which Pulp counts other units than the compare lists (a content type it does not know, or two units
 /// with one key).
-async fn compare_versions(c: &PulpClient, caps: &Capabilities, t: RepoType, a: &str, b: &str) -> anyhow::Result<Vec<String>> {
-    let units = async |v: &str| ops::content_units_except(c, caps, t, v, &[]).await;
+async fn compare_versions(c: &PulpClient, caps: &Capabilities, types: &[ContentType], a: &str, b: &str) -> anyhow::Result<Vec<String>> {
+    let units = async |v: &str| ops::content_units_except(c, caps, types, v, &[]).await;
     let (ka, kb) = (units(a).await?, units(b).await?);
     let mut lines = ops::diff_units(&ka, &kb).lines(&short(a), &short(b));
-    let mut warnings: Vec<String> = ops::not_compared(caps, t).into_iter().collect();
+    let mut warnings: Vec<String> = ops::not_compared(caps, types).into_iter().collect();
     for (v, keys) in [(a, &ka), (b, &kb)] {
         let n = c.get::<RepoVersion>(v, &[]).await?.content_summary.present_count();
         if n != keys.len() as u64 {
@@ -2866,6 +2907,9 @@ async fn compare_versions(c: &PulpClient, caps: &Capabilities, t: RepoType, a: &
 
 fn version_action(app: &mut App, act: Act, item: Value) {
     let href = s(&item, "pulp_href");
+    if crate::pulp::container::RepoKind::from_href(&href).is_some() {
+        return super::actions_container::version_action(app, act, item);
+    }
     let Some(t) = RepoType::from_href(&href) else {
         app.error("only RPM, File and Deb repository versions are managed here");
         return;
@@ -2891,27 +2935,28 @@ fn version_action(app: &mut App, act: Act, item: Value) {
             });
         }
         Act::Restore => restore_preview(app, t, href, number),
-        Act::Repair => repair(app, t, href, number),
+        Act::Repair => repair(app, t.version_repair(), href, number),
         Act::Scan if t == RepoType::Rpm => scan(app, href, number),
-        Act::Compare => version_compare(app, t, href),
+        Act::Compare => version_compare(app, t.content_types(), |o| RepoType::from_href(o) == Some(t), href),
         Act::Delete => version_delete(app, t, href, number),
         _ => {}
     }
 }
 
 /// Compare version `href` with the one other marked version, older -> newer.
-fn version_compare(app: &mut App, t: RepoType, href: String) {
+/// `types` are the content types it lists; `same` says whether the other version is of the same kind.
+pub(super) fn version_compare(app: &mut App, types: &'static [ContentType], same: impl Fn(&str) -> bool, href: String) {
     let marked: Vec<String> = app.list.marked.iter().filter(|m| **m != href).cloned().collect();
     let [other] = marked.as_slice() else {
         return app.error("mark exactly one other version with Space, then compare");
     };
-    if RepoType::from_href(other) != Some(t) {
+    if !same(other) {
         return app.error("compare needs two versions of one repository type");
     }
     let other = other.clone();
     app.job("compare versions", move |ctx| async move {
         let (a, b) = if version_number(&other) <= version_number(&href) { (other, href) } else { (href, other) };
-        let lines = compare_versions(&ctx.client, &ctx.caps, t, &a, &b).await?;
+        let lines = compare_versions(&ctx.client, &ctx.caps, types, &a, &b).await?;
         ap(move |app| app.text("Version comparison", lines))
     });
 }
@@ -2926,24 +2971,35 @@ fn version_delete(app: &mut App, t: RepoType, href: String, number: String) {
         }
         refuse_snapshot_of(&ctx, &href).await?;
         let (pubs, by) = ops::version_protection(&ctx.client, &ctx.caps, t, &href).await?;
-        let id = short(&href);
-        if !by.is_empty() {
-            let mut lines = vec![format!("Pulp refuses to delete version {number} ({id}): these distributions use it.")];
-            lines.extend(by.iter().map(|(d, why)| format!("  {} ({}): {why}", d.name, d.base_url.as_deref().unwrap_or(&d.base_path))));
-            lines.push("First re-point them to another version (Rollback or Distribute), or edit or delete them.".into());
-            return ap(move |app| app.text(format!("Cannot delete version {number}"), lines));
-        }
-        let lines = vec![
-            format!("Delete repository version {number} ({id}) and its {} publication(s).", pubs.len()),
-            "No distribution uses it. Deleting versions is never needed for rollback: re-point a distribution instead.".into(),
-        ];
-        let label = format!("delete version {number}");
-        ap(move |app| app.confirm_danger(format!("Delete version {number}"), lines, &id, move |app| delete_and_unmark(app, href, label)))
+        version_delete_dialog(number, href, Some(pubs.len()), by)
     });
 }
 
+/// The refusal text or the typed confirm of a version delete; `publications` is `None` for a type that has none.
+pub(super) fn version_delete_dialog(
+    number: String,
+    href: String,
+    publications: Option<usize>,
+    by: Vec<(Distribution, &'static str)>,
+) -> anyhow::Result<Apply> {
+    let id = short(&href);
+    if !by.is_empty() {
+        let mut lines = vec![format!("Pulp refuses to delete version {number} ({id}): these distributions use it.")];
+        lines.extend(by.iter().map(|(d, why)| format!("  {} ({}): {why}", d.name, d.base_url.as_deref().unwrap_or(&d.base_path))));
+        lines.push("First re-point them to another version (Rollback or Distribute), or edit or delete them.".into());
+        return ap(move |app| app.text(format!("Cannot delete version {number}"), lines));
+    }
+    let publications = publications.map(|n| format!(" and its {n} publication(s)")).unwrap_or_default();
+    let lines = vec![
+        format!("Delete repository version {number} ({id}){publications}."),
+        "No distribution uses it. Deleting versions is never needed for rollback: re-point a distribution instead.".into(),
+    ];
+    let label = format!("delete version {number}");
+    ap(move |app| app.confirm_danger(format!("Delete version {number}"), lines, &id, move |app| delete_and_unmark(app, href, label)))
+}
+
 /// Delete `href`; its mark goes when the delete completes (`unmark_when_deleted`).
-fn delete_and_unmark(app: &mut App, href: String, label: String) {
+pub(super) fn delete_and_unmark(app: &mut App, href: String, label: String) {
     app.job(label.clone(), move |ctx| async move {
         let m = ctx.client.delete(&href).await?;
         ap(move |app| unmark_when_deleted(app, href, m, label))
@@ -2993,9 +3049,9 @@ fn orphans_pruned(app: &mut App, label: &str, t: &Task) {
 }
 
 /// Repair of `version`: ask how deep to check, show what the version has, then repair on confirmation.
-fn repair(app: &mut App, t: RepoType, version: String, number: String) {
-    if caps(app).is_some_and(|c| !c.has_endpoint(t.version_repair())) {
-        return app.error(format!("not supported by this server: repository version repair ({})", t.version_repair()));
+pub(super) fn repair(app: &mut App, repair_path: &'static str, version: String, number: String) {
+    if caps(app).is_some_and(|c| !c.has_endpoint(repair_path)) {
+        return app.error(format!("not supported by this server: repository version repair ({repair_path})"));
     }
     let help = "on = read every file and compare its digest (slow); off = check only that each file exists";
     let verify = Field::new("verify_checksums", "Verify checksums", FieldKind::Bool).value("true").help(help);
@@ -3174,10 +3230,10 @@ fn restore_preview(app: &mut App, t: RepoType, version: String, number: String) 
         }
         let drops: &[&str] = if t == RepoType::Deb { &deb::NEW_VERSION_DROPS } else { &[] };
         // Href-aware, as Compare: the same key with another unit is other content.
-        let new = ops::content_units_except(c, &ctx.caps, t, &version, drops).await?;
-        let d = ops::diff_units(&ops::content_units_except(c, &ctx.caps, t, &latest, &[]).await?, &new);
+        let new = ops::content_units_except(c, &ctx.caps, t.content_types(), &version, drops).await?;
+        let d = ops::diff_units(&ops::content_units_except(c, &ctx.caps, t.content_types(), &latest, &[]).await?, &new);
         let mut diff = d.lines(&format!("latest {}", short(&latest)), &format!("new (= v{number})"));
-        diff.splice(1..1, ops::not_compared(&ctx.caps, t));
+        diff.splice(1..1, ops::not_compared(&ctx.caps, t.content_types()));
         let lines = restore_lines(t, &r, &number, diff);
         let typed = name.clone();
         ap(move |app| {
@@ -3860,10 +3916,7 @@ fn distribution_form(app: &mut App, t: RepoType, current: Option<Value>) {
             owner_refusal(cv, &serve, f, &b, &owned_labels)?;
         }
         let label = format!("{} distribution {}", if edit { "update" } else { "create" }, f.get("name"));
-        // The guard names that the picker loaded (href, name), for the confirm.
-        let options = f.fields.iter().find(|x| x.key == "content_guard").and_then(|x| x.options.as_ref());
-        let guards = options.into_iter().flatten().map(|i| (i.value.clone(), i.label.clone())).collect();
-        distribution_save(app, t, edit.then(|| v.clone()), b, serve, guards, label);
+        distribution_save(app, t, edit.then(|| v.clone()), b, serve, guard_options(f), label);
         Ok(())
     });
 }
@@ -3932,16 +3985,7 @@ fn distribution_edit_confirm(
             Some((v, _, how)) => format!("{} ({how})", short(&v)),
             None => "nothing".into(),
         };
-        if b.get("content_guard").is_some() {
-            for h in [&d["content_guard"], &b["content_guard"]].into_iter().filter_map(Value::as_str) {
-                // A guard that cannot be read (no permission, gone) keeps its href in the line.
-                if !guards.iter().any(|g| g.0 == h)
-                    && let Ok(g) = c.get::<Value>(h, &[("fields", "name".into())]).await
-                {
-                    guards.push((h.into(), s(&g, "name")));
-                }
-            }
-        }
+        read_guard_names(c, &d, &b, &mut guards).await;
         let mut lines = vec![format!("Distribution {name} ({})", s(&d, "base_url")), format!("  now serves:  {now}")];
         lines.extend(will.map(|w| format!("  will serve:  {w}")));
         lines.extend(url_change_lines(&d, &b, &guards));
@@ -3949,9 +3993,31 @@ fn distribution_edit_confirm(
     });
 }
 
+/// The guard names that the picker of form `f` loaded (href, name), for the edit confirm.
+pub(super) fn guard_options(f: &Form) -> Vec<(String, String)> {
+    let options = f.fields.iter().find(|x| x.key == "content_guard").and_then(|x| x.options.as_ref());
+    options.into_iter().flatten().map(|i| (i.value.clone(), i.label.clone())).collect()
+}
+
+/// Add to `guards` (href, name) the names of the guards of distribution `d` now and after the request body `b`, when `b`
+/// changes the guard.
+pub(super) async fn read_guard_names(c: &PulpClient, d: &Value, b: &Value, guards: &mut Vec<(String, String)>) {
+    if b.get("content_guard").is_none() {
+        return;
+    }
+    for h in [&d["content_guard"], &b["content_guard"]].into_iter().filter_map(Value::as_str) {
+        // A guard that cannot be read (no permission, gone) keeps its href in the line.
+        if !guards.iter().any(|g| g.0 == h)
+            && let Ok(g) = c.get::<Value>(h, &[("fields", "name".into())]).await
+        {
+            guards.push((h.into(), s(&g, "name")));
+        }
+    }
+}
+
 /// The base path, content guard and checkpoint flag of distribution `d` now and after the request body `b` (those
 /// that `b` changes), each with what the clients of its URL get then; a guard by its name in `guards` (href, name).
-fn url_change_lines(d: &Value, b: &Value, guards: &[(String, String)]) -> Vec<String> {
+pub(super) fn url_change_lines(d: &Value, b: &Value, guards: &[(String, String)]) -> Vec<String> {
     let mut lines = vec![];
     if let Some(p) = b["base_path"].as_str() {
         lines.push(format!("  base path:   {} -> {p}", s(d, "base_path")));
@@ -4433,7 +4499,7 @@ fn dashboard_lines(app: &App, stat: &mut dyn FnMut(Stat) -> String) -> Vec<Strin
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -4862,6 +4928,44 @@ mod tests {
             assert!(app.modal.is_none(), "{k}: no dialog");
         }
         assert_eq!(bodies(&server, "PATCH", &r).await, [json!({ "retain_repo_versions": 5 }), json!({ "pulp_labels": { "a": "b" } })]);
+    }
+
+    #[test]
+    fn remote_fields_are_the_common_fields_in_form_order() {
+        let keys = |f: &[Field]| f.iter().map(|x| x.key.clone()).collect::<Vec<_>>();
+        assert_eq!(
+            keys(&remote_fields(&Value::Null, "u", vec!["immediate".into()])),
+            [
+                "name",
+                "url",
+                "policy",
+                "tls_validation",
+                "ca_cert",
+                "client_cert",
+                "client_key",
+                "username",
+                "password",
+                "proxy_url",
+                "proxy_username",
+                "proxy_password",
+                "download_concurrency",
+                "rate_limit",
+                "labels"
+            ]
+        );
+        let edit = remote_fields(
+            &json!({ "name": "r", "url": "https://h/", "policy": "on_demand", "tls_validation": false, "username": "u" }),
+            "u",
+            vec![],
+        );
+        assert_eq!(
+            ["policy", "tls_validation", "username"].map(|k| edit.iter().find(|f| f.key == k).unwrap().value.clone()),
+            ["on_demand", "false", ""]
+        );
+        assert_eq!(
+            keys(&tuning_fields(&Value::Null)),
+            ["total_timeout", "connect_timeout", "sock_connect_timeout", "sock_read_timeout", "max_retries", "headers"]
+        );
     }
 
     #[test]
@@ -7115,7 +7219,7 @@ mod tests {
         assert_eq!(version_number("/p/r/1/versions/latest/"), 0, "not a version: sorts first");
     }
 
-    const API: &str = "/pulp/api/v3/";
+    pub(crate) const API: &str = "/pulp/api/v3/";
 
     /// An app connected to `server` as profile `lab`, with an in-memory store.
     /// Only this Pulp user (`op`, from `login/`) holds a role on the publication at `href`: one that pulp-tui made, so
@@ -7125,7 +7229,7 @@ mod tests {
         get(server, &format!("{href}list_roles/"), json!({ "roles": [{ "role": "owner", "users": ["op"], "groups": [] }] })).await;
     }
 
-    async fn connected(server: &wiremock::MockServer) -> (App, tokio::sync::mpsc::UnboundedReceiver<super::super::app::Msg>) {
+    pub(crate) async fn connected(server: &wiremock::MockServer) -> (App, tokio::sync::mpsc::UnboundedReceiver<super::super::app::Msg>) {
         // The app is on the Dashboard, which a finished task reloads; every Pulp answers status/.
         get(server, &format!("{API}status/"), json!({ "versions": [] })).await;
         let st = Arc::new(Store::open_in_memory().await.unwrap());
@@ -7149,13 +7253,13 @@ mod tests {
         caps
     }
 
-    async fn settle(app: &mut App, rx: &mut tokio::sync::mpsc::UnboundedReceiver<super::super::app::Msg>) {
+    pub(crate) async fn settle(app: &mut App, rx: &mut tokio::sync::mpsc::UnboundedReceiver<super::super::app::Msg>) {
         while !app.jobs.is_empty() {
             app.handle_msg(rx.recv().await.unwrap());
         }
     }
 
-    async fn get(server: &wiremock::MockServer, p: &str, body: Value) {
+    pub(crate) async fn get(server: &wiremock::MockServer, p: &str, body: Value) {
         use wiremock::matchers::{method, path};
         wiremock::Mock::given(method("GET"))
             .and(path(p))
@@ -7164,7 +7268,7 @@ mod tests {
             .await;
     }
 
-    fn page(results: Value) -> Value {
+    pub(crate) fn page(results: Value) -> Value {
         json!({ "count": results.as_array().map_or(0, Vec::len), "next": null, "results": results })
     }
 
@@ -9368,7 +9472,7 @@ mod tests {
     }
 
     /// The bodies of the requests with `verb` to `p`.
-    async fn bodies(server: &wiremock::MockServer, verb: &str, p: &str) -> Vec<Value> {
+    pub(crate) async fn bodies(server: &wiremock::MockServer, verb: &str, p: &str) -> Vec<Value> {
         let sent = server.received_requests().await.unwrap();
         sent.iter().filter(|r| r.method.as_str() == verb && r.url.path() == p).map(|r| r.body_json().unwrap_or(Value::Null)).collect()
     }
@@ -9698,18 +9802,18 @@ mod tests {
         assert_eq!(bodies(&server, "DELETE", &d).await.len(), 1);
     }
 
-    async fn answer(server: &wiremock::MockServer, verb: &str, p: &str, status: u16, body: Value) {
+    pub(crate) async fn answer(server: &wiremock::MockServer, verb: &str, p: &str, status: u16, body: Value) {
         use wiremock::matchers::{method, path};
         let r = wiremock::ResponseTemplate::new(status).set_body_json(body);
         wiremock::Mock::given(method(verb)).and(path(p)).respond_with(r).mount(server).await;
     }
 
-    fn set(f: &mut Form, k: &str, v: &str) {
+    pub(crate) fn set(f: &mut Form, k: &str, v: &str) {
         f.fields.iter_mut().find(|x| x.key == k).unwrap().value = v.into();
     }
 
     /// Set `values` in the open form and submit it; the form must take them.
-    fn fill_and_submit(app: &mut App, values: &[(&str, &str)]) {
+    pub(crate) fn fill_and_submit(app: &mut App, values: &[(&str, &str)]) {
         let Some(crate::tui::app::Modal::Form { mut form, mut submit }) = app.modal.take() else { panic!("no form") };
         values.iter().for_each(|(k, v)| set(&mut form, k, v));
         submit(app, &form).unwrap();

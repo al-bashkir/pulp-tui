@@ -6,14 +6,14 @@ for normal operation.
 
 ## Layers
 
-| Layer          | Modules                                                       |
-| -------------- | ------------------------------------------------------------- |
-| Transport      | `src/pulp/client.rs`                                          |
-| Capabilities   | `src/pulp/caps.rs`                                            |
-| Typed adapters | `src/pulp/models.rs`, `ops.rs`, `rpm.rs`, `file.rs`, `deb.rs` |
-| Services       | `src/cv.rs`, `replication.rs`, `filters.rs`, `repo_export.rs` |
-| Storage        | `src/store.rs`                                                |
-| TUI            | `src/tui/` (`view.rs` renders only)                           |
+| Layer          | Modules                                                                       |
+| -------------- | ----------------------------------------------------------------------------- |
+| Transport      | `src/pulp/client.rs`                                                          |
+| Capabilities   | `src/pulp/caps.rs`                                                            |
+| Typed adapters | `src/pulp/models.rs`, `ops.rs`, `rpm.rs`, `file.rs`, `deb.rs`, `container.rs` |
+| Services       | `src/cv.rs`, `replication.rs`, `filters.rs`, `repo_export.rs`                 |
+| Storage        | `src/store.rs`                                                                |
+| TUI            | `src/tui/` (`view.rs` renders only)                                           |
 
 * **Transport**: auth (basic, bearer, mTLS), TLS (always verified, custom CA bundles),
   proxies, timeouts, a concurrency semaphore, retries for reads only, pagination, a
@@ -31,6 +31,19 @@ Plugins: the REST operations of one plugin go in `src/pulp/<plugin>.rs`. `RepoTy
 `Feature`). Dispatch on it with an exhaustive `match`, with no `_ =>` arm and no
 `unwrap_or(RepoType::X)`, so a new type is a compile error at each place that must handle
 it.
+
+pulp_container is not a `RepoType`: it never publishes, and it has two repository kinds, two
+remote kinds and two distribution kinds. `src/pulp/container.rs` holds its endpoints, schemas
+and content types, and the parse of a repository href (`RepoKind::from_href`, `Repo::parse`).
+`RepoType::from_href` of a container href stays `None`. `Repo::Sync` and `Repo::Push` decide
+by type which actions exist: `SyncAction` (sync, add, remove, copy) takes a `SyncRepo`,
+`PushAction` (remove image, remove signatures) a `PushRepo`, and `Action` (tag, untag, sign)
+either. So the compiler stops a request that the repository kind does not have. The same
+split keeps container out of Content Views, publications and the fallback replication: they
+take a `RepoType`, which a container repository does not have. The TUI
+screens are `ContainerScreen` (`src/tui/kinds_container.rs`) and its actions
+(`src/tui/actions_container.rs`). Native replication and Pulp exporters work on the server
+side, so they include container.
 
 ## Runtime
 

@@ -29,6 +29,12 @@ async fn served_content_is_found_on_a_server_without_a_content_origin_through_th
     }
     let (url, id) = (url(), unique("f99"));
     let c = client_for(&url, "pulp3");
+    // pulpcore before 3.95 cannot run without CONTENT_ORIGIN: unset, it is the deploy-check sentinel (settings.py).
+    let status: Value = c.get(&c.api("status/"), &[]).await.unwrap();
+    if status["content_settings"]["content_origin"] == "UNREACHABLE" {
+        eprintln!("skipping: this pulpcore needs a CONTENT_ORIGIN; pulp3 has the sentinel UNREACHABLE");
+        return;
+    }
     let (repo, remote) = synced_repo(&c, RepoType::File, &id, "file/PULP_MANIFEST", "mirror").await;
     let p = ops::create_publication(&c, RepoType::File, &latest(&c, &repo).await, &json!({}), &no_progress).await.unwrap();
     let dist = ops::ensure_distribution(&c, RepoType::File, &id, &id, Some(&p), &json!({}), None, &no_progress).await.unwrap();

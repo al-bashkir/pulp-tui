@@ -1949,3 +1949,136 @@ async fn cli_shows_control_characters_of_server_text_as_escapes() {
     assert!(out.status.success() && !raw(&out.stdout) && !raw(&out.stderr), "{text:?} {:?}", String::from_utf8_lossy(&out.stderr));
     assert!(text.contains(r"connected as adm\u001b[8min") && text.contains(r"3.63.0\u001b]0;V\u0007"), "{text:?}");
 }
+
+/// pulp_container `repository_deleted_with_distribution`: a distribution delete takes its push repository along, and on
+/// servers with the sole-repository cascade also a container repository that no other distribution serves. A version
+/// pin or no binding takes nothing.
+#[tokio::test]
+async fn the_only_distribution_of_a_container_repository_takes_it_along() {
+    use pulp_tui::pulp::container::{self, PUSH_MIGRATE, RepoKind};
+    let server = MockServer::start().await;
+    let push = format!("{API}repositories/container/container-push/1/");
+    let (sync, sync2) = (format!("{API}repositories/container/container/1/"), format!("{API}repositories/container/container/2/"));
+    serve_json(&server, &push, json!({ "name": "ns/p" })).await;
+    serve_json(&server, &sync, json!({ "name": "ns/web" })).await;
+    for (repo, n) in [(&sync, 1), (&sync2, 2)] {
+        Mock::given(method("GET"))
+            .and(path(format!("{API}distributions/container/container/")))
+            .and(query_param("repository", repo.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "count": n, "next": null, "results": [] })))
+            .mount(&server)
+            .await;
+    }
+    let c = client(&server, |_, _| {});
+    let dists = format!("{API}distributions/container/container/");
+    let (mut caps, mut caps_old) = (Capabilities::default(), Capabilities::default());
+    caps.load_openapi(&json!({ "paths": { &dists: {}, PUSH_MIGRATE: {} } }));
+    caps_old.load_openapi(&json!({ "paths": { &dists: {} } }));
+    let gone = async |caps: &Capabilities, d: Value| container::deleted_with(&c, caps, &d).await.unwrap().map(|g| (g.kind, g.name));
+    assert_eq!(gone(&caps, json!({ "repository": push })).await, Some((RepoKind::Push, "ns/p".into())));
+    assert_eq!(gone(&caps_old, json!({ "repository": push })).await, Some((RepoKind::Push, "ns/p".into())));
+    assert_eq!(gone(&caps, json!({ "repository": sync })).await, Some((RepoKind::Sync, "ns/web".into())));
+    assert_eq!(gone(&caps, json!({ "repository": sync2 })).await, None, "another distribution serves it");
+    assert_eq!(gone(&caps_old, json!({ "repository": sync })).await, None, "this server deletes only push repositories");
+    assert_eq!(gone(&caps, json!({ "repository": null, "repository_version": format!("{push}versions/1/") })).await, None);
+    assert_eq!(gone(&caps, json!({ "repository": null, "repository_version": null })).await, None);
+}
+
+/// pulp_container `ContainerNamespaceViewSet.destroy`: a namespace delete takes its distributions (container and
+/// pull-through) and, for each container distribution, what a distribution delete takes. The lists have no namespace
+/// filter that both kinds share, so the client filters on `namespace`.
+#[tokio::test]
+async fn namespace_impact_names_its_distributions_and_the_repositories_that_go() {
+    use pulp_tui::pulp::container::{self, Gone, PUSH_MIGRATE, RepoKind};
+    let server = MockServer::start().await;
+    let ns = format!("{API}pulp_container/namespaces/1/");
+    let other = format!("{API}pulp_container/namespaces/2/");
+    let push = format!("{API}repositories/container/container-push/1/");
+    let (sync, sync2) = (format!("{API}repositories/container/container/1/"), format!("{API}repositories/container/container/2/"));
+    serve_json(&server, &push, json!({ "name": "ns/p" })).await;
+    serve_json(&server, &sync, json!({ "name": "ns/web" })).await;
+    serve_json(&server, &sync2, json!({ "name": "other/web" })).await;
+    let dists = format!("{API}distributions/container/container/");
+    for (repo, n) in [(&sync, 1), (&sync2, 1)] {
+        Mock::given(method("GET"))
+            .and(path(&dists))
+            .and(query_param("repository", repo.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "count": n, "next": null, "results": [] })))
+            .mount(&server)
+            .await;
+    }
+    let page = |rows: Value| json!({ "count": rows.as_array().unwrap().len(), "next": null, "results": rows });
+    let d = |name: &str, namespace: &str, repo: &str| json!({ "pulp_href": format!("{dists}{name}/"), "name": name, "namespace": namespace, "repository": repo });
+    // `other/c` is listed by `ns-hub`: Pulp deletes it with the hub (database cascade) but not its repository.
+    // `other/d` is not listed by any hub of `ns`.
+    let rows =
+        [d("ns/a", &ns, &push), d("ns/b", &ns, &sync), d("other/c", &other, &sync2), d("other/d", &other, &sync2), d("ns/v", &ns, "")];
+    serve_json(&server, &dists, page(json!(rows))).await;
+    let pull = format!("{API}distributions/container/pull-through/");
+    let hubs = json!([
+        { "name": "ns-hub", "namespace": ns, "distributions": [format!("{dists}other/c/")] },
+        { "name": "other-hub", "namespace": other, "distributions": [format!("{dists}ns/a/")] },
+        { "name": "free", "namespace": null, "distributions": [] },
+    ]);
+    serve_json(&server, &pull, page(hubs)).await;
+    let c = client(&server, |_, _| {});
+    let (mut caps, mut caps_old) = (Capabilities::default(), Capabilities::default());
+    caps.load_openapi(&json!({ "paths": { &dists: {}, &pull: {}, PUSH_MIGRATE: {} } }));
+    caps_old.load_openapi(&json!({ "paths": { &dists: {}, &pull: {} } }));
+    let impact = async |caps: &Capabilities| container::namespace_impact(&c, caps, &json!({ "pulp_href": ns })).await.unwrap();
+    let i = impact(&caps).await;
+    assert_eq!((i.distributions, i.pull_through), (["ns/a", "ns/b", "ns/v"].map(String::from).to_vec(), vec!["ns-hub".to_string()]));
+    assert_eq!(i.linked, ["other/c"], "listed by a pull-through distribution of the namespace; its repository stays");
+    let gone = |kind, href: &String, name: &str| Gone { kind, href: href.clone(), name: name.into() };
+    assert_eq!(i.repositories, [gone(RepoKind::Push, &push, "ns/p"), gone(RepoKind::Sync, &sync, "ns/web")]);
+    assert_eq!(impact(&caps_old).await.repositories, [gone(RepoKind::Push, &push, "ns/p")], "this server deletes only push repositories");
+}
+
+/// A server whose pull-through list has no `namespace` makes the impact read fail: counting 0 would let the confirm
+/// name less than Pulp deletes.
+#[tokio::test]
+async fn namespace_impact_fails_when_a_row_has_no_namespace() {
+    use pulp_tui::pulp::container;
+    let server = MockServer::start().await;
+    let page = json!({ "count": 1, "next": null, "results": [{ "name": "hub" }] });
+    serve_json(&server, &format!("{API}distributions/container/container/"), json!({ "count": 0, "next": null, "results": [] })).await;
+    serve_json(&server, &format!("{API}distributions/container/pull-through/"), page).await;
+    let c = client(&server, |_, _| {});
+    let r =
+        container::namespace_impact(&c, &Capabilities::default(), &json!({ "pulp_href": format!("{API}pulp_container/namespaces/1/") }))
+            .await;
+    assert!(r.is_err(), "{:?}", r.map(|i| i.pull_through));
+}
+
+/// A pull-through row without `distributions` fails the impact read: the distributions it lists go with it.
+#[tokio::test]
+async fn namespace_impact_fails_when_a_pull_through_has_no_distributions() {
+    use pulp_tui::pulp::container;
+    let server = MockServer::start().await;
+    let ns = format!("{API}pulp_container/namespaces/1/");
+    let page = json!({ "count": 1, "next": null, "results": [{ "name": "hub", "namespace": ns }] });
+    serve_json(&server, &format!("{API}distributions/container/container/"), json!({ "count": 0, "next": null, "results": [] })).await;
+    serve_json(&server, &format!("{API}distributions/container/pull-through/"), page).await;
+    let c = client(&server, |_, _| {});
+    let r = container::namespace_impact(&c, &Capabilities::default(), &json!({ "pulp_href": ns })).await;
+    assert!(r.is_err(), "{:?}", r.map(|i| i.pull_through));
+}
+
+/// A label is set with its value and unset with the key alone, each on the unit's own `set_label/` or `unset_label/`.
+#[tokio::test]
+async fn labels_are_set_and_unset_on_one_unit() {
+    let server = MockServer::start().await;
+    let tag = format!("{API}content/container/tags/1/");
+    for (action, body) in [("set_label", json!({ "key": "k", "value": "v" })), ("unset_label", json!({ "key": "k" }))] {
+        Mock::given(method("POST"))
+            .and(path(format!("{tag}{action}/")))
+            .and(body_json(body))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "k": "v" })))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let c = client(&server, |_, _| {});
+    assert!(matches!(ops::set_label(&c, &tag, "k", Some("v")).await.unwrap(), Mutation::Object(_)));
+    ops::set_label(&c, &tag, "k", None).await.unwrap();
+}

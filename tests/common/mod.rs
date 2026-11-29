@@ -4,7 +4,7 @@
 
 use pulp_tui::config::{Config, Profile, Settings};
 use pulp_tui::pulp::ops::{self, no_progress};
-use pulp_tui::pulp::{Mutation, PulpClient, RepoType};
+use pulp_tui::pulp::{Capabilities, Feature, Mutation, PulpClient, RepoType};
 use pulp_tui::store::Store;
 use pulp_tui::tui::app::{App, Modal, Msg, NO_PROFILE, Screen};
 use pulp_tui::tui::form::FieldKind;
@@ -60,6 +60,37 @@ pub fn client() -> PulpClient {
 /// Upstream fixture repositories as seen from inside the Pulp container.
 pub fn upstream() -> String {
     std::env::var("PULP_TUI_TEST_UPSTREAM").unwrap_or_else(|_| "http://host.containers.internal:8000".into())
+}
+
+pub fn upstream_client() -> PulpClient {
+    client_for(&std::env::var("PULP_TUI_TEST_UPSTREAM_URL").unwrap_or_else(|_| "http://127.0.0.1:8081".into()), "pulp2")
+}
+
+/// URL of pulp2 as seen from the pulp1 container.
+pub fn upstream_from_downstream() -> String {
+    std::env::var("PULP_TUI_TEST_UPSTREAM_INTERNAL").unwrap_or_else(|_| "http://host.containers.internal:8081".into())
+}
+
+/// An Upstream Pulp on pulp1 for the pulp2 distributions named `prefix*`, policy `nodelete` where the server has it.
+pub async fn upstream_pulp(dst: &PulpClient, caps: &Capabilities, prefix: &str) -> String {
+    let mut body = json!({
+        "name": prefix, "base_url": upstream_from_downstream(), "api_root": "pulp/",
+        "username": "admin", "password": std::env::var("PULP_TUI_TEST_PASSWORD").unwrap_or_else(|_| "password".into()),
+        "q_select": format!("name__startswith=\"{prefix}\""),
+    });
+    if caps.supports(Feature::ReplicationPolicy) {
+        body["policy"] = "nodelete".into();
+    }
+    ops::create(dst, &dst.api("upstream-pulps/"), &body, "/upstream-pulps/", &no_progress).await.unwrap()
+}
+
+/// The tag names in the latest version of container repository `repo`, sorted.
+pub async fn tag_names(c: &PulpClient, repo: &str) -> Vec<String> {
+    let q = [("repository_version", latest(c, repo).await)];
+    let tags: Vec<Value> = c.list_all(&c.api("content/container/tags/"), &q, 10_000).await.unwrap();
+    let mut names: Vec<String> = tags.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
+    names.sort();
+    names
 }
 
 pub fn fixtures() -> PathBuf {

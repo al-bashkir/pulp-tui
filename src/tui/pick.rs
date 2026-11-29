@@ -3,12 +3,16 @@
 use super::app::{Ctx, unavailable};
 use super::form::{PickItem, Source};
 use super::kinds::short;
-use crate::pulp::{Capabilities, RepoType};
+use super::kinds_container::ContainerPick;
+use crate::pulp::container::{DistKind, RepoKind};
+use crate::pulp::{Capabilities, Feature, RepoType};
 use anyhow::{anyhow, bail};
 use serde_json::Value;
 
 const CAP: usize = 20_000;
 const NAME_HREF: &str = "name,pulp_href";
+/// A Content View snapshot is marked by its label, so the exporter picker reads the labels too.
+const EXPORT_FIELDS: &str = "name,pulp_href,pulp_labels";
 
 /// One collection to list: path, `fields` query, label field, value field, note.
 type Spec = (&'static str, &'static str, &'static str, &'static str, &'static str);
@@ -38,21 +42,39 @@ pub async fn load_options(ctx: &Ctx, source: &Source, role: &str) -> anyhow::Res
 
 /// The collections of a source of plugin objects; None for another source.
 fn plugin_specs(caps: &Capabilities, source: &Source) -> Option<Vec<Spec>> {
-    // A server may lack one of the plugins: list only what it has installed (status, which needs no OpenAPI) and
-    // what its API offers.
-    let repos = |fields| {
-        let present = RepoType::ALL.into_iter().filter(|t| caps.supports(t.feature()) && caps.has_endpoint(t.repositories()));
-        present.map(|t| (t.repositories(), fields, "name", "pulp_href", t.component())).collect()
-    };
     Some(match source {
         Source::Repos(Some(t)) => vec![(t.repositories(), NAME_HREF, "name", "name", "")],
-        Source::Repos(None) => repos(NAME_HREF),
-        Source::ExportRepos => repos("name,pulp_href,pulp_labels"),
+        Source::Repos(None) => repo_specs(caps, NAME_HREF),
+        Source::ExportRepos { container } => {
+            let more = container_specs(caps, ContainerPick::Repos).into_iter().filter(|_| *container);
+            repo_specs(caps, EXPORT_FIELDS).into_iter().chain(more.map(|s| (s.0, EXPORT_FIELDS, s.2, s.3, s.4))).collect()
+        }
         Source::Remotes(t) => vec![(t.remotes(), NAME_HREF, "name", "name", "")],
         Source::SyncRemotes(t) => sync_remotes(caps, *t).into_iter().map(|(path, note)| (path, NAME_HREF, "name", "name", note)).collect(),
         Source::Distributions(t) => vec![(t.distributions(), NAME_HREF, "name", "name", "")],
+        Source::Container(p) => container_specs(caps, *p),
         _ => return None,
     })
+}
+
+/// The repository collections of the RPM, File and Deb plugins. A server may lack one of the plugins: list only what it
+/// has installed (status, which needs no OpenAPI) and what its API offers.
+fn repo_specs(caps: &Capabilities, fields: &'static str) -> Vec<Spec> {
+    let present = RepoType::ALL.into_iter().filter(|t| caps.supports(t.feature()) && caps.has_endpoint(t.repositories()));
+    present.map(|t| (t.repositories(), fields, "name", "pulp_href", t.component())).collect()
+}
+
+/// The collections of a container picker, when the server has the plugin and the endpoint.
+fn container_specs(caps: &Capabilities, p: ContainerPick) -> Vec<Spec> {
+    let by_name = |path, note| (path, NAME_HREF, "name", "pulp_href", note);
+    let all = match p {
+        ContainerPick::Repos => {
+            vec![by_name(RepoKind::Sync.collection(), "container"), by_name(RepoKind::Push.collection(), "container push")]
+        }
+        ContainerPick::Remotes(k) => vec![by_name(k.collection(), "")],
+        ContainerPick::Distributions => vec![by_name(DistKind::Container.collection(), "")],
+    };
+    all.into_iter().filter(|s| caps.supports(Feature::Container) && caps.has_endpoint(s.0)).collect()
 }
 
 /// The collection of a source of pulpcore objects.
@@ -67,10 +89,11 @@ fn core_specs(source: &Source) -> Vec<Spec> {
         Source::Domains => vec![("domains/", NAME_HREF, "name", "pulp_href", "")],
         // No `_`: a new source is a compile error here.
         Source::Repos(_)
-        | Source::ExportRepos
+        | Source::ExportRepos { .. }
         | Source::Remotes(_)
         | Source::SyncRemotes(_)
         | Source::Distributions(_)
+        | Source::Container(_)
         | Source::RoleObjects
         | Source::ContentViews => vec![],
     }
@@ -124,7 +147,7 @@ async fn role_objects(ctx: &Ctx, role: &str) -> anyhow::Result<Vec<PickItem>> {
 }
 
 /// Known models: app label, model name (in permission codenames), collection.
-const MODELS: [(&str, &str, &str); 13] = [
+const MODELS: [(&str, &str, &str); 20] = [
     ("rpm", "rpmrepository", "repositories/rpm/rpm/"),
     ("rpm", "rpmremote", "remotes/rpm/rpm/"),
     ("rpm", "rpmdistribution", "distributions/rpm/rpm/"),
@@ -137,6 +160,13 @@ const MODELS: [(&str, &str, &str); 13] = [
     ("deb", "aptremote", "remotes/deb/apt/"),
     ("deb", "aptdistribution", "distributions/deb/apt/"),
     ("deb", "aptpublication", "publications/deb/apt/"),
+    ("container", "containerrepository", "repositories/container/container/"),
+    ("container", "containerpushrepository", "repositories/container/container-push/"),
+    ("container", "containerremote", "remotes/container/container/"),
+    ("container", "containerpullthroughremote", "remotes/container/pull-through/"),
+    ("container", "containerdistribution", "distributions/container/container/"),
+    ("container", "containerpullthroughdistribution", "distributions/container/pull-through/"),
+    ("container", "containernamespace", "pulp_container/namespaces/"),
     ("core", "group", "groups/"),
 ];
 
@@ -163,6 +193,66 @@ mod tests {
     use std::sync::Arc;
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn container_pickers_list_the_hrefs_of_their_collections() {
+        use crate::pulp::container::{DistKind, RemoteKind, RepoKind};
+        use crate::tui::kinds_container::ContainerPick as P;
+        let mut caps = Capabilities::default();
+        caps.versions.insert("container".into(), "2.30.1".into());
+        let repos = |k: RepoKind, note| (k.collection(), NAME_HREF, "name", "pulp_href", note);
+        assert_eq!(container_specs(&caps, P::Repos), [repos(RepoKind::Sync, "container"), repos(RepoKind::Push, "container push")]);
+        let remote = |k: RemoteKind| (k.collection(), NAME_HREF, "name", "pulp_href", "");
+        assert_eq!(container_specs(&caps, P::Remotes(RemoteKind::PullThrough)), [remote(RemoteKind::PullThrough)]);
+        let dist = (DistKind::Container.collection(), NAME_HREF, "name", "pulp_href", "");
+        assert_eq!(container_specs(&caps, P::Distributions), [dist]);
+        let source = Source::Container(P::Repos);
+        assert_eq!(plugin_specs(&caps, &source).map(|s| s.len()), Some(2));
+        assert!(core_specs(&source).is_empty());
+        assert!(plugin_specs(&caps, &Source::Repos(None)).unwrap().is_empty(), "no container repository reaches the Content View picker");
+        let none = Capabilities::default();
+        assert!([P::Repos, P::Remotes(RemoteKind::Container), P::Distributions].into_iter().all(|p| container_specs(&none, p).is_empty()));
+    }
+
+    /// A Pulp export takes container repositories; a filesystem export (publications of RPM, File and Deb) and a Content
+    /// View do not, so their pickers do not list them.
+    #[test]
+    fn the_pulp_export_picker_lists_container_repositories_and_the_filesystem_and_content_view_pickers_do_not() {
+        let mut caps = Capabilities::default();
+        caps.versions.insert("rpm".into(), "3.0".into());
+        caps.versions.insert("container".into(), "2.30.1".into());
+        let paths = |s: &Source| plugin_specs(&caps, s).unwrap().into_iter().map(|x| (x.0, x.4)).collect::<Vec<_>>();
+        let pulp = Source::ExportRepos { container: true };
+        let export = paths(&pulp);
+        assert!(export.contains(&("repositories/container/container/", "container")), "{export:?}");
+        assert!(export.contains(&("repositories/container/container-push/", "container push")), "{export:?}");
+        assert!(export.contains(&("repositories/rpm/rpm/", "rpm")), "{export:?}");
+        let fields: Vec<&str> = plugin_specs(&caps, &pulp).unwrap().into_iter().map(|x| x.1).collect();
+        assert!(fields.iter().all(|f| *f == "name,pulp_href,pulp_labels"), "{fields:?}");
+        assert_eq!(paths(&Source::ExportRepos { container: false }), [("repositories/rpm/rpm/", "rpm")]);
+        assert!(paths(&Source::Repos(None)).iter().all(|(p, _)| !p.starts_with("repositories/container/")));
+    }
+
+    #[test]
+    fn container_roles_resolve_to_their_collections() {
+        let p = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let one = |codename: &str| role_collection(&p(&[codename]));
+        assert_eq!(
+            role_collection(&p(&["container.view_containerrepository", "container.sync_containerrepository"])),
+            Some("repositories/container/container/")
+        );
+        assert_eq!(one("container.view_containerpushrepository"), Some("repositories/container/container-push/"));
+        assert_eq!(one("container.view_containerremote"), Some("remotes/container/container/"));
+        assert_eq!(one("container.view_containerpullthroughremote"), Some("remotes/container/pull-through/"));
+        assert_eq!(one("container.view_containerdistribution"), Some("distributions/container/container/"));
+        assert_eq!(one("container.view_containerpullthroughdistribution"), Some("distributions/container/pull-through/"));
+        assert_eq!(one("container.view_containernamespace"), Some("pulp_container/namespaces/"));
+        assert_eq!(
+            role_collection(&p(&["container.view_containernamespace", "container.namespace_view_containerdistribution"])),
+            None,
+            "mixed: type the href"
+        );
+    }
 
     #[test]
     fn role_collection_maps_single_model() {

@@ -206,6 +206,15 @@ pub fn version_number(v: &str) -> u64 {
     v.trim_end_matches('/').rsplit('/').next().and_then(|n| n.parse().ok()).unwrap_or(0)
 }
 
+/// Last path segment of an href (short id for display).
+pub fn short(href: &str) -> String {
+    let t = href.trim_end_matches('/');
+    match t.rsplit_once("/versions/") {
+        Some((repo, n)) => format!("{}@v{n}", repo.rsplit('/').next().unwrap_or_default().chars().take(8).collect::<String>()),
+        None => t.rsplit('/').next().unwrap_or_default().chars().take(13).collect(),
+    }
+}
+
 /// The distributions that make Pulp refuse to delete `version`, each with the reason: pulpcore
 /// `Repository.protected_versions`. `pubs`: the publications of its repository (the list has only
 /// complete ones). File, RPM and Deb distributions serve from publications.
@@ -789,6 +798,14 @@ pub async fn add_content(c: &PulpClient, repo: &str, units: Vec<String>) -> Resu
     c.post(&format!("{repo}modify/"), &json!({ "add_content_units": units })).await
 }
 
+/// Set label `key` of the content unit `href` to `value`, or unset it (`None`); Pulp answers at once, no task.
+pub async fn set_label(c: &PulpClient, href: &str, key: &str, value: Option<&str>) -> Result<Mutation> {
+    match value {
+        Some(v) => c.post(&format!("{href}set_label/"), &json!({ "key": key, "value": v })).await,
+        None => c.post(&format!("{href}unset_label/"), &json!({ "key": key })).await,
+    }
+}
+
 /// A new latest version of `repo` with the content of its older `version`. Pulp makes no version when
 /// the latest one already has that content.
 pub async fn restore_version(c: &PulpClient, repo: &str, version: &str) -> Result<Mutation> {
@@ -893,19 +910,19 @@ pub async fn content_keys_except(
     version: &str,
     skip: &[&str],
 ) -> Result<BTreeSet<String>> {
-    Ok(content_units_except(c, caps, t, version, skip).await?.into_keys().collect())
+    Ok(content_units_except(c, caps, t.content_types(), version, skip).await?.into_keys().collect())
 }
 
 /// `content_keys_except`, each key with the `pulp_href` of its unit (`diff_units`).
 pub async fn content_units_except(
     c: &PulpClient,
     caps: &Capabilities,
-    t: RepoType,
+    types: &[ContentType],
     version: &str,
     skip: &[&str],
 ) -> Result<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
-    for ct in t.content_types().iter().filter(|ct| !skip.contains(&ct.path) && caps.has_endpoint(ct.path)) {
+    for ct in types.iter().filter(|ct| !skip.contains(&ct.path) && caps.has_endpoint(ct.path)) {
         let fields = if ct.fields.contains("pulp_href") { ct.fields.to_string() } else { format!("pulp_href,{}", ct.fields) };
         let q = [("repository_version", version.to_string()), ("fields", fields), ("limit", CONTENT_PAGE.into())];
         let units: Vec<Value> = c.list_all(&c.api(ct.path), &q, 2_000_000).await?;
@@ -914,9 +931,9 @@ pub async fn content_units_except(
     Ok(out)
 }
 
-/// The line that names the content types of `t` that the server has no endpoint for, if any.
-pub fn not_compared(caps: &Capabilities, t: RepoType) -> Option<String> {
-    let absent: Vec<&str> = t.content_types().iter().filter(|ct| !caps.has_endpoint(ct.path)).map(|ct| ct.label).collect();
+/// The line that names the content types of `types` that the server has no endpoint for, if any.
+pub fn not_compared(caps: &Capabilities, types: &[ContentType]) -> Option<String> {
+    let absent: Vec<&str> = types.iter().filter(|ct| !caps.has_endpoint(ct.path)).map(|ct| ct.label).collect();
     (!absent.is_empty()).then(|| format!("not compared (not on this server): {}", absent.join(", ")))
 }
 

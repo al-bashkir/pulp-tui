@@ -2,10 +2,12 @@
 
 pub mod actions;
 pub mod actions_admin;
+pub mod actions_container;
 pub mod actions_cv;
 pub mod app;
 pub mod form;
 pub mod kinds;
+pub mod kinds_container;
 pub mod pick;
 pub mod tasks;
 pub mod view;

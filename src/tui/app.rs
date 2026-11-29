@@ -1431,8 +1431,11 @@ impl App {
         self.list.selected = (self.list.selected + 1).min(self.list.items.len().saturating_sub(1));
     }
 
+    /// The next type of the cycle that the server has (a server without a plugin skips its screens); 16 steps are more
+    /// than the longest cycle, so a cycle of only unsupported screens stops.
     fn toggle_type(&mut self) {
-        let Some(next) = self.list.kind.toggle() else { return };
+        let lacks = |k: &Kind| self.conn.as_ref().is_some_and(|c| k.unsupported(&c.caps).is_some());
+        let Some(next) = std::iter::successors(self.list.kind.toggle(), Kind::toggle).take(16).find(|k| !lacks(k)) else { return };
         if self.history.is_empty() {
             self.open(Screen::List(next));
         } else {
@@ -3286,6 +3289,37 @@ mod tests {
         KeyEvent::new(c, KeyModifiers::NONE)
     }
 
+    /// `t` skips the screens that the server lacks: without pulp_container, Deb goes back to RPM as before the
+    /// container screens were in the cycle.
+    #[tokio::test]
+    async fn the_type_toggle_skips_the_screens_that_the_server_lacks() {
+        use crate::pulp::RepoType;
+        use crate::pulp::container::RemoteKind;
+        use crate::tui::kinds_container::ContainerScreen;
+        let server = wiremock::MockServer::start().await;
+        let (mut app, _rx) = crate::tui::actions::tests::connected(&server).await;
+        let mut caps = Capabilities::default();
+        for p in ["rpm", "file", "deb"] {
+            caps.versions.insert(p.into(), "1.0.0".into());
+        }
+        app.conn.as_mut().unwrap().caps = caps.clone().into();
+        for (from, to) in [
+            (Kind::Remotes(RepoType::Deb, false), Kind::Remotes(RepoType::Rpm, false)),
+            (Kind::Distributions(RepoType::Deb), Kind::Distributions(RepoType::Rpm)),
+        ] {
+            (app.screen, app.list, app.history) = (Screen::List(from.clone()), ListState::new(from.clone()), vec![]);
+            app.handle_key(ch('t'));
+            assert_eq!(app.screen, Screen::List(to), "{from:?}");
+        }
+        caps.versions.insert("container".into(), "2.30.1".into());
+        app.conn.as_mut().unwrap().caps = caps.into();
+        let deb = Kind::Remotes(RepoType::Deb, false);
+        (app.screen, app.list, app.history) = (Screen::List(deb.clone()), ListState::new(deb), vec![]);
+        app.handle_key(ch('t'));
+        let container = Kind::Container(ContainerScreen::Remotes(RemoteKind::Container));
+        assert_eq!(app.screen, Screen::List(container), "with the plugin the cycle goes on to the container screens");
+    }
+
     /// A character key like crossterm delivers it: uppercase letters come with SHIFT.
     fn ch(c: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(c), if c.is_uppercase() { KeyModifiers::SHIFT } else { KeyModifiers::NONE })
@@ -3468,12 +3502,12 @@ mod tests {
             t.draw(|f| super::super::view::draw(f, app)).unwrap();
             t.backend().to_string()
         };
-        // 30 rows (26 screens, 4 headers) in 19 lines.
+        // 32 rows (28 screens, 4 headers) in 19 lines.
         let s = draw(&app);
-        assert!(s.contains("│ CONTENT ") && s.contains("│  File Repositories │") && s.contains("▼ 10 more"), "{s}");
+        assert!(s.contains("│ CONTENT ") && s.contains("│  File Repositories │") && s.contains("▼ 11 more"), "{s}");
         app.handle_key(ch('G'));
         let s = draw(&app);
-        assert!(s.contains("▶ Logs") && s.contains("│ SYSTEM ") && s.contains("▲ 10") && !s.contains("▼"), "{s}");
+        assert!(s.contains("▶ Logs") && s.contains("│ SYSTEM ") && s.contains("▲ 12") && !s.contains("▼"), "{s}");
     }
 
     #[tokio::test]
@@ -3491,7 +3525,7 @@ mod tests {
         app.handle_key(ch('k'));
         assert_eq!(app.nav, at("File Repositories"));
         app.handle_key(ch('j'));
-        assert_eq!(app.nav, at("Remotes"));
+        assert_eq!(app.nav, at("Container Repos"));
         // `.` shows it, and `x` on it shows it again.
         app.handle_key(ch('.'));
         app.handle_key(ch('k'));

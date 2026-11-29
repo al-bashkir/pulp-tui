@@ -4,6 +4,8 @@ use super::actions::{log_lines, pretty};
 use super::app::{App, Focus, Level, Modal, Screen, item_key};
 use super::form::{Field, FieldKind, Form, Picker};
 use super::kinds::{self, Kind, s};
+use super::kinds_container::ContainerScreen;
+use crate::pulp::container::DistKind;
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -246,18 +248,20 @@ fn task_detail(v: &serde_json::Value) -> Vec<String> {
 fn detail_lines(kind: &Kind, v: &serde_json::Value) -> Vec<String> {
     let mut out = vec![];
     match kind {
-        Kind::Distributions(_) => {
-            out.push(format!("URL: {}", s(v, "base_url")));
-            out.push(match (v["publication"].as_str(), v["repository_version"].as_str(), v["repository"].as_str()) {
-                (Some(p), _, _) => format!("PINNED to publication {} (immutable)", kinds::short(p)),
-                (_, Some(rv), _) => format!("PINNED to repository version {}", kinds::short(rv)),
-                (_, _, Some(r)) if v["checkpoint"] == true => {
-                    format!("CHECKPOINTS of repository {} at <base path>/<timestamp>/", kinds::short(r))
-                }
-                (_, _, Some(r)) => format!("FOLLOWS LATEST of repository {}", kinds::short(r)),
-                _ => "UNBOUND: serves nothing".into(),
-            });
-            out.push(String::new());
+        Kind::Distributions(_) => out.extend([format!("URL: {}", s(v, "base_url")), binding(v), String::new()]),
+        Kind::Container(ContainerScreen::Distributions(DistKind::Container)) => {
+            let path = s(v, "registry_path");
+            out.extend([format!("Registry path: {path}"), format!("Pull: podman pull {path}"), binding(v), String::new()]);
+        }
+        Kind::Container(ContainerScreen::Distributions(DistKind::PullThrough)) => {
+            let n = v["distributions"].as_array().map_or(0, Vec::len);
+            let label = crate::pulp::container::PULL_THROUGH_LABEL;
+            out.extend(DistKind::PullThrough.marked_path(v).map(|p| format!("Base path: {p} (Pulp keeps it in the label {label})")));
+            out.extend([
+                format!("Remote: {}", kinds::short(&s(v, "remote"))),
+                format!("Distributions in its list (made by its pulls or linked to it): {n}; Pulp deletes them with it"),
+                String::new(),
+            ]);
         }
         Kind::Repos(..) => {
             out.push(match v["retain_repo_versions"].as_u64() {
@@ -278,6 +282,17 @@ fn detail_lines(kind: &Kind, v: &serde_json::Value) -> Vec<String> {
     crate::session_log::redact(&mut v);
     out.extend(pretty(&v));
     out
+}
+
+/// What distribution `v` serves. A container distribution has no publication and no checkpoint.
+fn binding(v: &serde_json::Value) -> String {
+    match (v["publication"].as_str(), v["repository_version"].as_str(), v["repository"].as_str()) {
+        (Some(p), _, _) => format!("PINNED to publication {} (immutable)", kinds::short(p)),
+        (_, Some(rv), _) => format!("PINNED to repository version {}", kinds::short(rv)),
+        (_, _, Some(r)) if v["checkpoint"] == true => format!("CHECKPOINTS of repository {} at <base path>/<timestamp>/", kinds::short(r)),
+        (_, _, Some(r)) => format!("FOLLOWS LATEST of repository {}", kinds::short(r)),
+        _ => "UNBOUND: serves nothing".into(),
+    }
 }
 
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
@@ -697,6 +712,32 @@ mod tests {
             binding(serde_json::json!({ "repository": "/r/", "checkpoint": true })),
             "CHECKPOINTS of repository r at <base path>/<timestamp>/"
         );
+    }
+
+    #[test]
+    fn container_distribution_details_show_the_pull_line() {
+        let details = |k: DistKind, v: serde_json::Value| detail_lines(&Kind::Container(ContainerScreen::Distributions(k)), &v);
+        let repo = "/pulp/api/v3/repositories/container/container/0190abcd-1234/";
+        let path = "127.0.0.1:8080/ns/web";
+        assert_eq!(
+            &details(DistKind::Container, serde_json::json!({ "registry_path": path, "repository": repo }))[..4],
+            [
+                "Registry path: 127.0.0.1:8080/ns/web",
+                "Pull: podman pull 127.0.0.1:8080/ns/web",
+                "FOLLOWS LATEST of repository 0190abcd-1234",
+                ""
+            ]
+        );
+        let pinned = serde_json::json!({ "registry_path": path, "repository_version": format!("{repo}versions/2/") });
+        assert_eq!(details(DistKind::Container, pinned)[2], "PINNED to repository version 0190abcd@v2");
+        assert_eq!(details(DistKind::Container, serde_json::json!({ "registry_path": path }))[2], "UNBOUND: serves nothing");
+        let pull = serde_json::json!({ "remote": "/pulp/api/v3/remotes/container/pull-through/0190eeee-1/", "distributions": ["/d/1/"] });
+        assert_eq!(
+            &details(DistKind::PullThrough, pull)[..3],
+            ["Remote: 0190eeee-1", "Distributions in its list (made by its pulls or linked to it): 1; Pulp deletes them with it", ""]
+        );
+        let marked = serde_json::json!({ "base_path": "6f1c-uuid", "pulp_labels": { "pulp_container.pull_through": "hub" } });
+        assert_eq!(details(DistKind::PullThrough, marked)[0], "Base path: hub (Pulp keeps it in the label pulp_container.pull_through)");
     }
 
     #[test]

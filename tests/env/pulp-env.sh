@@ -7,7 +7,9 @@
 #   tests/env/pulp-env.sh pg-up | pg-down   PostgreSQL for the shared-database tests
 #   tests/env/pulp-env.sh deb-signing-up [pulp1|pulp2]   Deb Release signing service (test GPG key)
 #   tests/env/pulp-env.sh rpm-signing-up [pulp1|pulp2]   RPM metadata signing service (same key)
-#   tests/env/pulp-env.sh up-all | down-all   pulp1, pulp2, PostgreSQL and the fixture http server (down-all: pulp3 too)
+#   tests/env/pulp-env.sh container-signing-up [pulp1|pulp2]   container manifest signing service (same key; needs skopeo in the image)
+#   tests/env/pulp-env.sh container-image   build localhost/pulp-tui-fixture:1 and :2 (one-file OCI images, for pulp_container tests)
+#   tests/env/pulp-env.sh up-all | down-all  pulp1, pulp2, PostgreSQL and the fixture http server (down-all: pulp3 too)
 #
 # pulp1 (port 8080) is the main/downstream server. pulp2 (port 8081) is only
 # needed by the replication tests (upstream). pulp3 (port 8082) has no CONTENT_ORIGIN, the
@@ -223,6 +225,67 @@ EOS
   echo "$svc registered on $name"
 }
 
+# Signing service for container manifests (skopeo standalone-sign), with the test GPG key of deb_signing_up
+# (made here when missing). Idempotent. Without skopeo in the container it warns and registers nothing (exit 0):
+# the live sign test then skips.
+container_signing_up() {
+  local name=$1 port svc=pulp-tui-container-test
+  port=$(port_of "$name")
+  if curl -fsS -u "admin:$ADMIN_PASSWORD" "http://127.0.0.1:$port/pulp/api/v3/signing-services/?name=$svc" | grep -q '"count":1'; then
+    echo "$svc already registered on $name"
+    return 0
+  fi
+  pulp_exec --interactive --user pulp "$name" bash -s -- /var/lib/pulp/pulp-tui-gpg "$svc" <<'EOS'
+set -euo pipefail
+home=$1 svc=$2
+if ! command -v skopeo >/dev/null; then
+  echo "warning: skopeo is missing in this container: $svc not registered" >&2
+  exit 0
+fi
+script=$home/sign-manifest.sh
+mkdir -p "$home"
+chmod 700 "$home"
+export GNUPGHOME=$home
+fpr() { gpg --batch --list-secret-keys --with-colons | awk -F: '/^fpr:/ {print $10; exit}'; }
+[ -n "$(fpr)" ] || gpg --batch --pinentry-mode loopback --passphrase '' \
+  --quick-generate-key 'pulp-tui test <pulp-tui@example.com>' rsa2048 sign never
+# Pulp calls it with the manifest file as $1, and REFERENCE (the image) and SIG_PATH (the output) in the environment.
+{
+  echo '#!/bin/bash'
+  echo "export GNUPGHOME=$home"
+  echo "GPG_KEY_ID=$(fpr)"
+  cat <<'EOF'
+set -e
+skopeo standalone-sign "$1" "$REFERENCE" "$GPG_KEY_ID" --output "$SIG_PATH"
+echo "{\"signature_path\": \"$SIG_PATH\"}"
+EOF
+} >"$script"
+chmod 755 "$script"
+pulpcore-manager add-signing-service "$svc" "$script" "$(fpr)" \
+  --class container:ManifestSigningService --gnupghome "$home"
+EOS
+  echo "$svc: done on $name"
+}
+
+# Two tiny one-file OCI images on the host (localhost/pulp-tui-fixture:1 and :2) for the pulp_container
+# live tests: `podman push` sends them to Pulp. Idempotent: an existing image is kept.
+container_image() {
+  local n ctr rc
+  for n in 1 2; do
+    if $RUNTIME image exists "localhost/pulp-tui-fixture:$n"; then continue; fi
+    mkdir -p "$ENV_DIR"
+    echo "fixture $n" >"$ENV_DIR/fixture-$n.txt"
+    ctr=$(buildah from scratch)
+    # The working container is removed on every path (no trap: it would outlive the loop and the function).
+    rc=0
+    { buildah copy "$ctr" "$ENV_DIR/fixture-$n.txt" /fixture.txt >/dev/null &&
+      buildah commit --quiet "$ctr" "localhost/pulp-tui-fixture:$n" >/dev/null; } || rc=$?
+    buildah rm "$ctr" >/dev/null 2>&1 || true
+    [ "$rc" -eq 0 ] || return "$rc"
+    echo "built localhost/pulp-tui-fixture:$n"
+  done
+}
+
 cmd=${1:-status}
 shift || true
 case "$cmd" in
@@ -234,8 +297,10 @@ case "$cmd" in
   http-down) http_down ;;
   deb-signing-up) deb_signing_up "${1:-pulp1}" ;;
   rpm-signing-up) rpm_signing_up "${1:-pulp1}" ;;
+  container-signing-up) container_signing_up "${1:-pulp1}" ;;
+  container-image) container_image ;;
   up-all) up pulp1; up pulp2; pg_up; http_up ;;
   down-all) down pulp1; down pulp2; down pulp3; pg_down; http_down ;;
   status) $RUNTIME ps -a --filter name=pulp --format '{{.Names}} {{.Status}} {{.Ports}}' ;;
-  *) echo "usage: $0 up|down|status [pulp1|pulp2|pulp3] | pg-up|pg-down | http-up|http-down | deb-signing-up|rpm-signing-up [pulp1|pulp2] | up-all|down-all" >&2; exit 2 ;;
+  *) echo "usage: $0 up|down|status [pulp1|pulp2|pulp3] | pg-up|pg-down | http-up|http-down | deb-signing-up|rpm-signing-up|container-signing-up [pulp1|pulp2] | container-image | up-all|down-all" >&2; exit 2 ;;
 esac

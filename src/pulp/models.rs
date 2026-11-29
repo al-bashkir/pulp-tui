@@ -169,7 +169,7 @@ pub struct ContentType {
     pub key: fn(&Value) -> String,
 }
 
-fn text(v: &Value, k: &str) -> String {
+pub(super) fn text(v: &Value, k: &str) -> String {
     match &v[k] {
         Value::String(s) => s.clone(),
         Value::Null => String::new(),

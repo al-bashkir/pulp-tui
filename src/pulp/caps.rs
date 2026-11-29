@@ -2,6 +2,7 @@
 //! from `login/` (or `users/?username=` on older servers), and available endpoints/fields/enums from the live OpenAPI schema.
 
 use super::client::{PulpClient, PulpError, Result};
+use super::container;
 use super::models::Status;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -60,6 +61,7 @@ pub enum Feature {
     Domains,
     Artifacts,
     AccessPolicies,
+    Container,
 }
 
 impl Feature {
@@ -88,6 +90,7 @@ impl Feature {
             Feature::Domains => "domains (domains/, with DOMAIN_ENABLED on the server)",
             Feature::Artifacts => "artifacts API (artifacts/)",
             Feature::AccessPolicies => "access policies API (access_policies/)",
+            Feature::Container => "pulp_container plugin",
         }
     }
 }
@@ -244,6 +247,7 @@ impl Capabilities {
             Feature::Domains => self.status.as_ref().and_then(|s| s.domain_enabled) == Some(true) && self.has_endpoint("domains/"),
             Feature::Artifacts => self.has_endpoint("artifacts/"),
             Feature::AccessPolicies => self.has_endpoint("access_policies/"),
+            Feature::Container => self.versions.contains_key(container::COMPONENT),
         }
     }
 
@@ -341,5 +345,13 @@ mod tests {
         assert_eq!(c.field_enum("rpm.RpmRemote", "policy").unwrap(), ["immediate", "on_demand", "streamed"]);
         assert_eq!(c.field_enum("RpmRepositorySyncURL", "skip_types").unwrap(), ["srpm", "treeinfo"]);
         assert_eq!(c.field_enum("UpstreamPulp", "name"), None);
+    }
+
+    #[test]
+    fn container_needs_its_status_component() {
+        let mut c = Capabilities::default();
+        assert_eq!(c.require(Feature::Container).unwrap_err().to_string(), "not supported by this server: pulp_container plugin");
+        c.versions.insert("container".into(), "2.30.1".into());
+        assert!(c.supports(Feature::Container));
     }
 }

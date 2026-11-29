@@ -17,15 +17,6 @@ use pulp_tui::tui::kinds::{Act, Kind};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-fn upstream_client() -> PulpClient {
-    client_for(&std::env::var("PULP_TUI_TEST_UPSTREAM_URL").unwrap_or_else(|_| "http://127.0.0.1:8081".into()), "pulp2")
-}
-
-/// URL of pulp2 as seen from the pulp1 container.
-fn upstream_from_downstream() -> String {
-    std::env::var("PULP_TUI_TEST_UPSTREAM_INTERNAL").unwrap_or_else(|_| "http://host.containers.internal:8081".into())
-}
-
 /// Upstream RPM repo (pinned publication) + File repo (follows latest via autopublish).
 async fn upstream_content(up: &PulpClient, prefix: &str) -> (String, String) {
     let (rpm_repo, _) = synced_repo(up, RepoType::Rpm, &format!("{prefix}-os"), "rpm/", "additive").await;
@@ -76,19 +67,6 @@ async fn downstream_has(c: &PulpClient, dist_name: &str, nevra: &str) -> bool {
     };
     ops::verify_served(c, RepoType::Rpm, d.base_url.as_deref().unwrap(), &version, &Value::Null).await.unwrap();
     ops::content_keys(c, RepoType::Rpm, Some(&version)).await.unwrap().contains(nevra)
-}
-
-/// An Upstream Pulp on pulp1 for the pulp2 distributions named `prefix*`, policy `nodelete` where the server has it.
-async fn upstream_pulp(dst: &PulpClient, caps: &Capabilities, prefix: &str) -> String {
-    let mut body = json!({
-        "name": prefix, "base_url": upstream_from_downstream(), "api_root": "pulp/",
-        "username": "admin", "password": std::env::var("PULP_TUI_TEST_PASSWORD").unwrap_or_else(|_| "password".into()),
-        "q_select": format!("name__startswith=\"{prefix}\""),
-    });
-    if caps.supports(Feature::ReplicationPolicy) {
-        body["policy"] = "nodelete".into();
-    }
-    ops::create(dst, &dst.api("upstream-pulps/"), &body, "/upstream-pulps/", &no_progress).await.unwrap()
 }
 
 /// A canceled replication, started from the TUI, ends (its Task Center row becomes final) and is never reported
