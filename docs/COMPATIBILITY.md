@@ -3,26 +3,29 @@
 ## Tested versions
 
 On 2026-11-29, all live tests (`tests/run-live.sh`; `real` with Debian `main`, Rocky 9
-BaseOS and AppStream; `origin`) passed on fresh containers of three images. Each image ran
-811 unit, 66 mock HTTP, 182 live (11 scenarios, `container` included), 4 `real` and 1
-`origin` test. The versions are those that `status/` of each server gives:
+BaseOS and AppStream; `origin`) passed on fresh containers of three images. The final run on
+`latest`, after the last fixes, ran 816 unit, 66 mock HTTP, 182 live (11 scenarios, `container`
+included), 4 `real` and 1 `origin` test. On 3.95.3 and 3.63.36 the full suite passed earlier
+the same day (811 unit, 66 mock HTTP, 182 live, 4 `real`, 1 `origin`); after the last fixes,
+816 unit, 66 mock HTTP and the 12 `container` tests passed again on fresh containers of each.
+The versions are those that `status/` of each server gives; `real` is the time of the
+`live_real` tests (3.63.36 and 3.95.3: of the earlier full run):
 
 | Image                       | pulpcore / pulp_file | pulp_rpm | pulp_deb | pulp_container | `real` |
 | --------------------------- | -------------------- | -------- | -------- | -------------- | ------ |
 | `quay.io/pulp/pulp:3.63.36` | 3.63.36              | 3.27.12  | 3.5.4    | 2.22.8         | 751 s  |
 | `quay.io/pulp/pulp:3.95.3`  | 3.95.3               | 3.34.0   | 3.8.1    | 2.27.0         | 761 s  |
-| `quay.io/pulp/pulp:latest`  | 3.125.0              | 3.39.5   | 3.11.1   | 2.30.1         | 558 s  |
+| `quay.io/pulp/pulp:latest`  | 3.125.0              | 3.39.5   | 3.11.1   | 2.30.1         | 538 s  |
 
 Client: Fedora 44 (Linux 7.3), Rust 1.100.0. The optional shared database: PostgreSQL 16.16
 (`docker.io/library/postgres:16`), sqlx 0.9.1.
 
-* On `latest`, the full suite ran before the three fixes below (808 unit tests), and the unit,
-  mock HTTP and `container` tests ran again after them.
 * `live_container` skips, with a message, what the server does not do. On `latest` a push
   makes a container repository, so the push repository checks skip: edit, remove image,
   remove signatures and the one-version refusal; the versions test repairs and deletes the
   versions of that container repository instead. On 3.95.3 and
-  3.63.36 the add from a pushed repository skips (a push repository has no `add/`); on
+  3.63.36 the add from a pushed repository skips (a push repository has no `add/`), and the
+  pull-through check says that there is no marker label (the base path stays editable); on
   3.63.36 the labels skip too (no `set_label/`).
 * `origin` skips on 3.63.36: that pulpcore cannot run without CONTENT_ORIGIN (unset, it is
   the sentinel `UNREACHABLE`, and `base_url` is not a path).
@@ -1082,6 +1085,21 @@ source in each image and its OpenAPI.
 * **Delete of a pull-through distribution.** The distributions in its `distributions` list go
   with it (`on_delete=CASCADE` of the link, in all three): those that pulls made and those
   that a user linked through the writable field, in any namespace. Their repositories stay.
+  pulp-tui names each of them; one that the user cannot see by its id.
+* **Pull-through base path.** 2.30.1 keeps the base path of a pull-through distribution in the
+  label `pulp_container.pull_through` and sets `base_path` to a UUID; it finds the distribution
+  of a pull by the label, refuses a base path change and `set_label`/`unset_label` of the label,
+  but takes a `PATCH` of `pulp_labels` without it (then the pulls stop). 2.22.8 and 2.27.0 have
+  no such label. pulp-tui shows the label value as the base path and refuses labels without it.
+* **Content guard of a distribution.** All three refuse every `content_guard` on a container
+  or pull-through distribution, also the default guard (HTTP 400 "Invalid hyperlink - Incorrect
+  URL match."; the serializer field names the route
+  `contentguards-container/content-redirect-detail`, which does not exist), and null. Each save
+  without the field sets the default content-redirect guard. The forms have no guard field.
+* **Remove.** `remove/` removes the given units and what only they use: a removed tag takes its
+  manifest, a removed list its manifests, each with blobs and signatures. A manifest that a
+  remaining tag or list names stays, also when it is given (`recursive_remove.py`, all three);
+  then Pulp makes no new version.
 * **Delete of a namespace.** Pulp deletes all its distributions and pull-through
   distributions, the distributions in other namespaces that those pull-through distributions
   list, and the repositories of the rule above (a push repository; on 2.30.1 also a sole
