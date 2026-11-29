@@ -410,8 +410,9 @@ no distribution serves it), the confirm says so and you type the repository name
 
 ### Remotes
 
-`t` toggles RPM, RPM ULN, File, File Git, Deb, Container, Pull-through (a type that the server
-lacks is skipped). **c** / **e** / **d** create / edit / delete, **i** full JSON. The form shows only the fields of the server's schema
+`t` toggles RPM, RPM ULN, File, File Git, Deb, Container, Pull-through. A type that the server
+lacks is skipped, the same for every type: for example Deb on a server without pulp_deb, or
+Container and Pull-through without pulp_container. **c** / **e** / **d** create / edit / delete, **i** full JSON. The form shows only the fields of the server's schema
 for the type. Delete lists the repositories that use the remote. Pulp does not delete a remote that an alternate
 content source (ACS) uses, so pulp-tui refuses it (also in a bulk delete) and names the ACS:
 delete them or change their remote first. An ACS takes only RPM, File and Deb remotes, never a
@@ -610,7 +611,8 @@ releases, components, indices and more). `/` searches package names or file path
 
 ### Distributions
 
-`t` toggles RPM/File/Deb/Container/Pull-through (a type that the server lacks is skipped). Details show **PINNED** (a publication or a version), **FOLLOWS
+`t` toggles RPM/File/Deb/Container/Pull-through; a type that the server lacks is skipped (as for
+Remotes). Details show **PINNED** (a publication or a version), **FOLLOWS
 LATEST** (a repository) or **CHECKPOINTS** (a checkpoint distribution of a repository). The
 *binding* column shows `pinned`, `latest` or `checkpoint`. **i** full JSON.
 
