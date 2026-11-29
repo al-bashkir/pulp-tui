@@ -17,15 +17,6 @@ use pulp_tui::tui::kinds::{Act, Kind};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-fn upstream_client() -> PulpClient {
-    client_for(&std::env::var("PULP_TUI_TEST_UPSTREAM_URL").unwrap_or_else(|_| "http://127.0.0.1:8081".into()), "pulp2")
-}
-
-/// URL of pulp2 as seen from the pulp1 container.
-fn upstream_from_downstream() -> String {
-    std::env::var("PULP_TUI_TEST_UPSTREAM_INTERNAL").unwrap_or_else(|_| "http://host.containers.internal:8081".into())
-}
-
 /// Upstream RPM repo (pinned publication) + File repo (follows latest via autopublish).
 async fn upstream_content(up: &PulpClient, prefix: &str) -> (String, String) {
     let (rpm_repo, _) = synced_repo(up, RepoType::Rpm, &format!("{prefix}-os"), "rpm/", "additive").await;

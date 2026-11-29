@@ -62,6 +62,15 @@ pub fn upstream() -> String {
     std::env::var("PULP_TUI_TEST_UPSTREAM").unwrap_or_else(|_| "http://host.containers.internal:8000".into())
 }
 
+pub fn upstream_client() -> PulpClient {
+    client_for(&std::env::var("PULP_TUI_TEST_UPSTREAM_URL").unwrap_or_else(|_| "http://127.0.0.1:8081".into()), "pulp2")
+}
+
+/// URL of pulp2 as seen from the pulp1 container.
+pub fn upstream_from_downstream() -> String {
+    std::env::var("PULP_TUI_TEST_UPSTREAM_INTERNAL").unwrap_or_else(|_| "http://host.containers.internal:8081".into())
+}
+
 pub fn fixtures() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/fixtures")
 }
