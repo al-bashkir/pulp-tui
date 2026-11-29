@@ -20,24 +20,40 @@ pub enum RepoKind {
     Push,
 }
 
+/// What a kind is called: the label of its screen, the REST collection and the OpenAPI schema. One row per variant, in
+/// the order of the enum.
+struct Names {
+    label: &'static str,
+    collection: &'static str,
+    schema: &'static str,
+}
+
+const fn names(label: &'static str, collection: &'static str, schema: &'static str) -> Names {
+    Names { label, collection, schema }
+}
+
+const REPO_NAMES: [Names; 2] = [
+    names("Container", "repositories/container/container/", "container.ContainerRepository"),
+    names("Container push", "repositories/container/container-push/", "container.ContainerPushRepository"),
+];
+const REMOTE_NAMES: [Names; 2] = [
+    names("Container", "remotes/container/container/", "container.ContainerRemote"),
+    names("Pull-through", "remotes/container/pull-through/", "container.ContainerPullThroughRemote"),
+];
+const DIST_NAMES: [Names; 2] = [
+    names("Container", "distributions/container/container/", "container.ContainerDistribution"),
+    names("Pull-through", "distributions/container/pull-through/", "container.ContainerPullThroughDistribution"),
+];
+
 impl RepoKind {
     pub fn label(self) -> &'static str {
-        match self {
-            RepoKind::Sync => "Container",
-            RepoKind::Push => "Container push",
-        }
+        REPO_NAMES[self as usize].label
     }
     pub fn collection(self) -> &'static str {
-        match self {
-            RepoKind::Sync => "repositories/container/container/",
-            RepoKind::Push => "repositories/container/container-push/",
-        }
+        REPO_NAMES[self as usize].collection
     }
     pub fn schema(self) -> &'static str {
-        match self {
-            RepoKind::Sync => "container.ContainerRepository",
-            RepoKind::Push => "container.ContainerPushRepository",
-        }
+        REPO_NAMES[self as usize].schema
     }
     /// OpenAPI path of `{repo}<action>` (for `has_operation`).
     pub fn endpoint(self, action: &str) -> String {
@@ -67,22 +83,13 @@ pub enum RemoteKind {
 
 impl RemoteKind {
     pub fn label(self) -> &'static str {
-        match self {
-            RemoteKind::Container => "Container",
-            RemoteKind::PullThrough => "Pull-through",
-        }
+        REMOTE_NAMES[self as usize].label
     }
     pub fn collection(self) -> &'static str {
-        match self {
-            RemoteKind::Container => "remotes/container/container/",
-            RemoteKind::PullThrough => "remotes/container/pull-through/",
-        }
+        REMOTE_NAMES[self as usize].collection
     }
     pub fn schema(self) -> &'static str {
-        match self {
-            RemoteKind::Container => "container.ContainerRemote",
-            RemoteKind::PullThrough => "container.ContainerPullThroughRemote",
-        }
+        REMOTE_NAMES[self as usize].schema
     }
 }
 
@@ -94,22 +101,13 @@ pub enum DistKind {
 
 impl DistKind {
     pub fn label(self) -> &'static str {
-        match self {
-            DistKind::Container => "Container",
-            DistKind::PullThrough => "Pull-through",
-        }
+        DIST_NAMES[self as usize].label
     }
     pub fn collection(self) -> &'static str {
-        match self {
-            DistKind::Container => "distributions/container/container/",
-            DistKind::PullThrough => "distributions/container/pull-through/",
-        }
+        DIST_NAMES[self as usize].collection
     }
     pub fn schema(self) -> &'static str {
-        match self {
-            DistKind::Container => "container.ContainerDistribution",
-            DistKind::PullThrough => "container.ContainerPullThroughDistribution",
-        }
+        DIST_NAMES[self as usize].schema
     }
 }
 
@@ -246,39 +244,56 @@ pub struct NamespaceImpact {
 /// `distributions`, fails the read: counting 0 would let the confirm name less than Pulp deletes.
 pub async fn namespace_impact(c: &PulpClient, caps: &Capabilities, ns: &Value) -> Result<NamespaceImpact> {
     let href = text(ns, "pulp_href");
-    let in_ns = |d: &Value| -> Result<bool> {
-        let owner = d.get("namespace");
-        Ok(*owner.ok_or_else(|| PulpError::Decode(format!("distribution {} has no namespace field", text(d, "name"))))? == href)
-    };
     let mut impact = NamespaceImpact::default();
-    let mut made: Vec<String> = vec![];
-    if caps.has_endpoint(DistKind::PullThrough.collection()) {
-        let q = [("fields", "name,namespace,distributions".to_string())];
-        let hubs: Vec<Value> = c.list_all(&c.api(DistKind::PullThrough.collection()), &q, 100_000).await?;
-        for d in &hubs {
-            if !in_ns(d)? {
-                continue;
-            }
-            let Some(list) = d["distributions"].as_array() else {
-                return Err(PulpError::Decode(format!("pull-through distribution {} has no distributions field", text(d, "name"))));
-            };
-            made.extend(list.iter().filter_map(Value::as_str).map(String::from));
-            impact.pull_through.push(text(d, "name"));
-        }
-    }
+    let made = match caps.has_endpoint(DistKind::PullThrough.collection()) {
+        true => pull_through_in(c, &href, &mut impact).await?,
+        false => vec![],
+    };
     if caps.has_endpoint(DistKind::Container.collection()) {
-        let q = [("fields", "pulp_href,name,namespace,repository".to_string())];
-        for d in c.list_all::<Value>(&c.api(DistKind::Container.collection()), &q, 100_000).await? {
-            if in_ns(&d)? {
-                impact.distributions.push(text(&d, "name"));
-                let gone = deleted_with(c, caps, &d).await?;
-                impact.repositories.extend(gone.filter(|g| !impact.repositories.iter().any(|r| r.href == g.href)));
-            } else if made.contains(&text(&d, "pulp_href")) {
-                impact.linked.push(text(&d, "name"));
-            }
-        }
+        distributions_in(c, caps, &href, &made, &mut impact).await?;
     }
     Ok(impact)
+}
+
+/// Whether distribution row `d` belongs to the namespace `href`. A row without `namespace` is an error.
+fn in_namespace(d: &Value, href: &str) -> Result<bool> {
+    let owner = d.get("namespace");
+    Ok(*owner.ok_or_else(|| PulpError::Decode(format!("distribution {} has no namespace field", text(d, "name"))))? == *href)
+}
+
+/// Add the pull-through distributions of namespace `href` to `impact`; return the hrefs of the distributions that they
+/// made.
+async fn pull_through_in(c: &PulpClient, href: &str, impact: &mut NamespaceImpact) -> Result<Vec<String>> {
+    let q = [("fields", "name,namespace,distributions".to_string())];
+    let hubs: Vec<Value> = c.list_all(&c.api(DistKind::PullThrough.collection()), &q, 100_000).await?;
+    let mut made = vec![];
+    for d in &hubs {
+        if !in_namespace(d, href)? {
+            continue;
+        }
+        let Some(list) = d["distributions"].as_array() else {
+            return Err(PulpError::Decode(format!("pull-through distribution {} has no distributions field", text(d, "name"))));
+        };
+        made.extend(list.iter().filter_map(Value::as_str).map(String::from));
+        impact.pull_through.push(text(d, "name"));
+    }
+    Ok(made)
+}
+
+/// Add the container distributions of namespace `href`, the repositories that go with them and the `linked` ones
+/// (those in `made`) to `impact`.
+async fn distributions_in(c: &PulpClient, caps: &Capabilities, href: &str, made: &[String], impact: &mut NamespaceImpact) -> Result<()> {
+    let q = [("fields", "pulp_href,name,namespace,repository".to_string())];
+    for d in c.list_all::<Value>(&c.api(DistKind::Container.collection()), &q, 100_000).await? {
+        if in_namespace(&d, href)? {
+            impact.distributions.push(text(&d, "name"));
+            let gone = deleted_with(c, caps, &d).await?;
+            impact.repositories.extend(gone.filter(|g| !impact.repositories.iter().any(|r| r.href == g.href)));
+        } else if made.contains(&text(&d, "pulp_href")) {
+            impact.linked.push(text(&d, "name"));
+        }
+    }
+    Ok(())
 }
 
 /// Href of a `Sync` repository. Only `Repo::parse` makes one.
