@@ -2,33 +2,37 @@
 
 ## Tested versions
 
-All live tests (`tests/run-live.sh`, `real` included) passed on 2026-11-28 on fresh
-containers of `quay.io/pulp/pulp:latest`:
-
-| Component                             | Version                                             |
-| ------------------------------------- | --------------------------------------------------- |
-| pulpcore                              | 3.125.0                                             |
-| pulp_file                             | 1.16.0                                              |
-| pulp_rpm                              | 3.39.5                                              |
-| pulp_deb                              | 3.11.1                                              |
-| pulp_container                        | 2.30.1                                              |
-| PostgreSQL (optional shared database) | 16.16 (`docker.io/library/postgres:16`), sqlx 0.9.1 |
-| Client OS                             | Fedora 44 (Linux 7.3), Rust 1.100.0                 |
-
-On 2026-11-09, all live scenarios, `real` included (Debian `main`, Rocky 9 BaseOS and
-AppStream), passed on fresh containers of these images: 685 unit, 53 mock HTTP, 162 live
-and 3 `real` tests on each.
+On 2026-11-29, all live tests (`tests/run-live.sh`; `real` with Debian `main`, Rocky 9
+BaseOS and AppStream; `origin`) passed on fresh containers of three images. Each image ran
+811 unit, 66 mock HTTP, 182 live (11 scenarios, `container` included), 4 `real` and 1
+`origin` test. The versions are those that `status/` of each server gives:
 
 | Image                       | pulpcore / pulp_file | pulp_rpm | pulp_deb | pulp_container | `real` |
 | --------------------------- | -------------------- | -------- | -------- | -------------- | ------ |
-| `quay.io/pulp/pulp:3.63.36` | 3.63.36              | 3.27.12  | 3.5.4    | 2.22.8         | 836 s  |
-| `quay.io/pulp/pulp:3.95.3`  | 3.95.3               | 3.34.0   | 3.8.1    | 2.27.0         | 816 s  |
-| `quay.io/pulp/pulp:latest`  | 3.123.1              | 3.39.5   | 3.11.1   | 2.30.1         | 644 s  |
+| `quay.io/pulp/pulp:3.63.36` | 3.63.36              | 3.27.12  | 3.5.4    | 2.22.8         | 751 s  |
+| `quay.io/pulp/pulp:3.95.3`  | 3.95.3               | 3.34.0   | 3.8.1    | 2.27.0         | 761 s  |
+| `quay.io/pulp/pulp:latest`  | 3.125.0              | 3.39.5   | 3.11.1   | 2.30.1         | 558 s  |
 
-* The runs of 2026-11-09 had no container scenario. The pulp_container versions are those of
-  the images. The `container` scenario
-  (`tests/live_container.rs`) ran live on `latest`; the facts of 2.22.8 and 2.27.0 below were
-  read in the source of their images.
+Client: Fedora 44 (Linux 7.3), Rust 1.100.0. The optional shared database: PostgreSQL 16.16
+(`docker.io/library/postgres:16`), sqlx 0.9.1.
+
+* On `latest`, the full suite ran before the three fixes below (808 unit tests), and the unit,
+  mock HTTP and `container` tests ran again after them.
+* `live_container` skips, with a message, what the server does not do. On `latest` a push
+  makes a container repository, so the push repository checks skip: edit, remove image,
+  remove signatures and the one-version refusal; the versions test repairs and deletes the
+  versions of that container repository instead. On 3.95.3 and
+  3.63.36 the add from a pushed repository skips (a push repository has no `add/`); on
+  3.63.36 the labels skip too (no `set_label/`).
+* `origin` skips on 3.63.36: that pulpcore cannot run without CONTENT_ORIGIN (unset, it is
+  the sentinel `UNREACHABLE`, and `base_url` is not a path).
+* The first runs on 3.95.3 and 3.63.36 found three faults that `latest` did not show: a copy
+  from the latest of a push repository (`source_repository` takes container repositories
+  only), Repair and Delete on a push repository version (Pulp's access policy refuses both),
+  and the `origin` test on 3.63.36. All three are fixed (the first two: see "pulp_container").
+* On 2026-11-09, before pulp_container support, all scenarios passed on the same three images
+  (`latest` was then pulpcore 3.123.1): 685 unit, 53 mock HTTP, 162 live and 3 `real` tests
+  on each.
 
 * On 3.95.3 and 3.63.36, four TUI tests new in audit 3 first failed. Each one used a field
   or a guard type that only newer servers have: File sync `optimize` (pulp_file 3.95.3),
@@ -217,13 +221,15 @@ next section.
   Content View (`exclude name=*-dbg`): signed, unsigned (`none`), resumed from a checkpoint,
   promoted to Dev, used by a composite. A per-release key of the source signs a
   `same as source` publish; a `none` publish removes it.
-* **Container** (`live_container`, pulp_container 2.30.1, through the TUI): a `podman push` of
-  a small fixture image, the screens (repositories, versions, tags, manifests, distributions
-  with the registry path, namespaces); container and pull-through remotes; sync of a pulp2
-  registry; tag, untag, copy, remove and add; compare, repair and delete of versions; sign;
-  the delete confirms of a distribution and a namespace against what Pulp deletes; a Pulp
-  export; native replication. A step that the server lacks (for example a push repository,
-  which a push makes only before 2.30) skips with a message.
+* **Container** (`live_container`, pulp_container 2.22.8, 2.27.0 and 2.30.1, through the
+  TUI): a `podman push` of a small fixture image, the screens (repositories, versions, tags,
+  manifests, distributions with the registry path, namespaces); container and pull-through
+  remotes; sync of a pulp2 registry; tag, untag, copy, remove and add; compare, repair and
+  delete of versions; sign; the delete confirms of a distribution and a namespace against what
+  Pulp deletes; a Pulp export; native replication. On 2.22.8 and 2.27.0 a push makes a push
+  repository, so the push checks run there: edit, remove image, remove signatures, the
+  one-version refusal, and versions without repair and delete. A step that the server lacks
+  skips with a message.
 * **Native replication**: select by `q_select`, `nodelete` policy, rerun, upstream update.
 * **Fallback replication**: dry run, create, idempotent rerun, upstream update, conflict
   with native-replicated objects, loop guard, self-replication guard.
@@ -1087,6 +1093,10 @@ source in each image and its OpenAPI.
   list and retrieve (`ContainerPushRepositoryVersionViewSet`, in all three), although the
   OpenAPI lists `repair/` and delete: Pulp answers HTTP 403, also to admin. pulp-tui offers no
   repair and no delete on them.
+* **Copy source.** `source_repository` of `copy_tags/` and `copy_manifests/` takes container
+  repositories only, in all three (a push repository gets HTTP 400 "Incorrect URL match").
+  `source_repository_version` takes a version of either kind. For the latest of a push
+  repository, pulp-tui sends its latest version.
 * **Sign.** A repository with exactly one distribution signs for its base path and refuses
   `future_base_path`; with none or several, Pulp needs it, and it must match the base path of
   the distribution (`serializers.py`; 2.27.0 and 2.30.1 use `get_full_path`, which is domain
