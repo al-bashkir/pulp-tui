@@ -227,15 +227,18 @@ EOS
 # Two tiny one-file OCI images on the host (localhost/pulp-tui-fixture:1 and :2) for the pulp_container
 # live tests: `podman push` sends them to Pulp. Idempotent: an existing image is kept.
 container_image() {
-  local n ctr
+  local n ctr rc
   for n in 1 2; do
     if $RUNTIME image exists "localhost/pulp-tui-fixture:$n"; then continue; fi
     mkdir -p "$ENV_DIR"
     echo "fixture $n" >"$ENV_DIR/fixture-$n.txt"
     ctr=$(buildah from scratch)
-    buildah copy "$ctr" "$ENV_DIR/fixture-$n.txt" /fixture.txt >/dev/null
-    buildah commit --quiet "$ctr" "localhost/pulp-tui-fixture:$n" >/dev/null
-    buildah rm "$ctr" >/dev/null
+    # The working container is removed on every path (no trap: it would outlive the loop and the function).
+    rc=0
+    { buildah copy "$ctr" "$ENV_DIR/fixture-$n.txt" /fixture.txt >/dev/null &&
+      buildah commit --quiet "$ctr" "localhost/pulp-tui-fixture:$n" >/dev/null; } || rc=$?
+    buildah rm "$ctr" >/dev/null 2>&1 || true
+    [ "$rc" -eq 0 ] || return "$rc"
     echo "built localhost/pulp-tui-fixture:$n"
   done
 }
