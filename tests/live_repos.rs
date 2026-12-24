@@ -1335,7 +1335,7 @@ async fn version_actions_through_the_tui(t: RepoType, path: &str) {
 }
 
 /// F76 (R29) through the TUI: `copy` has the units of the synced `src`. The Reclaim (R) confirm of `src` names `copy`,
-/// and after the reclaim the units of `copy` have no file either: pulpcore keeps only shared published metadata.
+/// and says whether `copy` loses its files too (before pulpcore 3.126) or keeps them; the reclaim then does that.
 #[tokio::test]
 async fn reclaim_space_names_a_repository_with_the_same_units_through_the_tui() {
     if !live_enabled() {
@@ -1362,9 +1362,11 @@ async fn reclaim_space_names_a_repository_with_the_same_units_through_the_tui() 
     assert_eq!(typed.as_deref(), Some(src.as_str()));
     assert_eq!(lines[0], format!("Reclaim disk space of {src}: Pulp deletes the stored files of its synced content."));
     assert!(lines.contains(&format!("  {copy_name}")), "{lines:?}");
+    let keeps = lines[6].starts_with("keep those files");
+    assert!(keeps || lines[6].starts_with("lose those files too"), "{lines:?}");
     settle(&mut app, &mut rx).await;
     let left = files().await;
-    assert!(!left.is_empty() && left.iter().all(|f| f["artifact"].is_null()), "{left:?}");
+    assert!(!left.is_empty() && left.iter().all(|f| f["artifact"].is_string() == keeps), "keeps {keeps}: {left:?}");
     cleanup(&c, &[&repo, &copy, &remote]).await;
 }
 

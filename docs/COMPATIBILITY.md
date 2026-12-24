@@ -368,12 +368,16 @@ What Pulp does, then what pulp-tui does. Versions are those in which the source 
 * **Reclaim space** (`repositories/reclaim_space/`: `repo_hrefs`, optional
   `repo_versions_keeplist`; progress report `reclaim-space.artifact`). It deletes the stored
   file of each unit of the repository that no kept version has, that has a remote artifact
-  (not an upload; no `force` in the API) and whose type allows it, also when other
-  repositories have the unit: `tasks/reclaim_space.py:41-43`
-  `exclude(pk__in=c_keep_qs, pulp_type=PublishedMetadata…)` keeps only shared published
-  metadata (the same lines in 3.63.36, 3.95.3 and 3.123.1). The other repositories then serve
-  the unit on demand too. The confirm names them from `repository_versions/?content__in=` for
-  the first 200 units of the latest version. The units stay. On pulp1 (5
+  (not an upload; no `force` in the API) and whose type allows it. Units that other
+  repositories have depend on the version (`tasks/reclaim_space.py`, read in the release tags):
+  * Before 3.126.0 their files go too: `exclude(pk__in=c_keep_qs, pulp_type=PublishedMetadata…)`
+    keeps only shared published metadata. The other repositories then serve the unit on demand.
+  * 3.126.0 and later, and the backports 3.85.39, 3.105.30 and 3.118.10, keep their files:
+    `exclude(pk__in=c_keep_qs)`. The changelog names only the lower memory use of that change.
+
+  The confirm says which one applies (`Capabilities::reclaim_keeps_shared`) and names the other
+  repositories from `repository_versions/?content__in=` for the first 200 units of the latest
+  version. The units stay. On pulp1 (5
   packages synced `immediate`): 5 files deleted, `artifact: null`, the distribution still
   served a package with the right digest, which then had its file again.
 * **Orphan cleanup** (`orphans/cleanup/`, task `orphan_cleanup`, progress reports

@@ -803,8 +803,8 @@ pub async fn repair_version(c: &PulpClient, version: &str, verify_checksums: boo
 
 pub const RECLAIM_SPACE: &str = "repositories/reclaim_space/";
 
-/// Delete the stored files of the content that only `repo` has and that a remote can give again; the content
-/// stays (on demand). The versions in `keep` keep their files.
+/// Delete the stored files of the content of `repo` that a remote can give again; the content stays (on demand).
+/// The versions in `keep` keep their files. Units that other repositories have: `Capabilities::reclaim_keeps_shared`.
 pub async fn reclaim_space(c: &PulpClient, repo: &str, keep: &[String]) -> Result<Mutation> {
     let mut body = json!({ "repo_hrefs": [repo] });
     if !keep.is_empty() {

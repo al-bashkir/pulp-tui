@@ -187,6 +187,16 @@ impl Capabilities {
     pub fn at_least(&self, component: &str, min: (u64, u64, u64)) -> bool {
         self.version(component).is_some_and(|v| v >= min)
     }
+    /// Whether `reclaim_space` keeps the files of units that another repository has: pulpcore 3.126.0, and its
+    /// backports. An unknown version is "no", so that the confirm warns about those files.
+    pub fn reclaim_keeps_shared(&self) -> bool {
+        match self.version("core") {
+            Some((3, 85, patch)) => patch >= 39,
+            Some((3, 105, patch)) => patch >= 30,
+            Some((3, 118, patch)) => patch >= 10,
+            _ => self.at_least("core", (3, 126, 0)),
+        }
+    }
     /// Unknown (no OpenAPI) is treated as "present"; the server then gives the final answer.
     pub fn has_endpoint(&self, rel: &str) -> bool {
         self.paths.is_empty() || self.paths.contains(rel)
@@ -275,6 +285,22 @@ impl Capabilities {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reclaim_keeps_shared_files_from_3_126_and_in_the_backports() {
+        let keeps = |v: &str| {
+            let mut c = Capabilities::default();
+            c.versions.insert("core".into(), v.into());
+            c.reclaim_keeps_shared()
+        };
+        for v in ["3.85.39", "3.105.30", "3.118.10", "3.126.0", "3.127.0", "4.0.0"] {
+            assert!(keeps(v), "{v}");
+        }
+        for v in ["3.63.52", "3.85.38", "3.95.3", "3.105.29", "3.118.9", "3.123.1", "3.125.3"] {
+            assert!(!keeps(v), "{v}");
+        }
+        assert!(!Capabilities::default().reclaim_keeps_shared(), "unknown version: warn");
+    }
 
     #[test]
     fn versions_and_features() {

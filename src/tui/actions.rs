@@ -1994,8 +1994,9 @@ fn reclaim(app: &mut App, repo: String) {
             .collect::<Result<_, _>>()
             .map_err(|_| "Keep versions: version numbers, e.g. 3,4".to_string())?;
         let repo = repo.clone();
+        let keeps_shared = caps(app).is_some_and(|c| c.reclaim_keeps_shared());
         app.job("impact of reclaiming space", move |ctx| async move {
-            let (name, lines) = reclaim_impact(&ctx.client, &repo, &keep).await?;
+            let (name, lines) = reclaim_impact(&ctx.client, &repo, &keep, keeps_shared).await?;
             let keep: Vec<String> = keep.iter().map(|n| version_of(&repo, *n as i64)).collect();
             ap(move |app| {
                 app.confirm_danger(format!("Reclaim space of {name}"), lines, &name.clone(), move |app| {
@@ -2012,7 +2013,8 @@ fn reclaim(app: &mut App, repo: String) {
 }
 
 /// The name of `repo` and the Reclaim confirm lines when versions `keep` keep their files, or why it is refused.
-async fn reclaim_impact(c: &PulpClient, repo: &str, keep: &[u64]) -> anyhow::Result<(String, Vec<String>)> {
+/// `keeps_shared`: `Capabilities::reclaim_keeps_shared`.
+async fn reclaim_impact(c: &PulpClient, repo: &str, keep: &[u64], keeps_shared: bool) -> anyhow::Result<(String, Vec<String>)> {
     let r: Value = c.get(repo, &[]).await?;
     if let Some(e) = snapshot_refusal(&r) {
         bail!(e);
@@ -2032,7 +2034,7 @@ async fn reclaim_impact(c: &PulpClient, repo: &str, keep: &[u64]) -> anyhow::Res
         remote,
         kept_line(keep),
     ];
-    lines.extend(shared_lines(sharing, ops::sees_everything(c).await?));
+    lines.extend(shared_lines(sharing, ops::sees_everything(c).await?, keeps_shared));
     Ok((name, lines))
 }
 
@@ -2061,13 +2063,17 @@ async fn remote_line(c: &PulpClient, r: &Value) -> anyhow::Result<String> {
     Ok(format!("Default remote: {}{policy}.", s(&v, "name")))
 }
 
-/// The Reclaim lines about other repositories with the same units: pulpcore's `reclaim_space` keeps only the files
-/// of shared published metadata. `sharing`: what `ops::sharing_repositories` read (`None`: no latest version);
-/// `all`: whether Pulp shows the user every repository (`ops::sees_everything`).
-fn shared_lines(sharing: Option<std::result::Result<ops::Sharing, String>>, all: bool) -> Vec<String> {
+/// The Reclaim lines about other repositories with the same units. `sharing`: what `ops::sharing_repositories` read
+/// (`None`: no latest version); `all`: whether Pulp shows the user every repository (`ops::sees_everything`);
+/// `keeps_shared`: whether the server keeps the files of those units (`Capabilities::reclaim_keeps_shared`).
+fn shared_lines(sharing: Option<std::result::Result<ops::Sharing, String>>, all: bool, keeps_shared: bool) -> Vec<String> {
     let mut lines = vec![
         "Other repositories with the same units (Content View snapshots, copies, syncs of the same upstream)".to_string(),
-        "lose those files too, unless a version kept here has the unit.".into(),
+        if keeps_shared {
+            "keep those files: Pulp deletes only the files of units that no other repository has.".into()
+        } else {
+            "lose those files too, unless a version kept here has the unit.".into()
+        },
     ];
     match sharing {
         None | Some(Ok(ops::Sharing { read: 0, .. })) => {}
@@ -10313,14 +10319,14 @@ mod tests {
             (read(3, 3), "Read 3 of the 3 units of its latest version; no other repository has any of them."),
             (Some(Err("permission denied [403]".into())), "Which other repositories have its units was not read: permission denied [403]"),
         ] {
-            let lines = shared_lines(sharing, true);
+            let lines = shared_lines(sharing, true, false);
             assert_eq!(lines.last().map(String::as_str), Some(last), "{lines:?}");
         }
     }
 
-    /// F76: pulpcore's reclaim also deletes the files of units that other repositories have (`reclaim_space` keeps only
-    /// shared published metadata). The confirm says so, and names the other repositories that have some units of the
-    /// latest version, with how many units it read. For a user who does not see every repository it says so.
+    /// F76: before 3.126, pulpcore's reclaim also deletes the files of units that other repositories have. The confirm
+    /// says so (or that they keep them), and names the other repositories that have some units of the latest version,
+    /// with how many units it read. For a user who does not see every repository it says so.
     #[tokio::test]
     async fn reclaim_space_names_the_other_repositories_that_have_its_units() {
         use crate::tui::app::Modal;
@@ -10385,6 +10391,13 @@ mod tests {
         );
         get(&server, &format!("{API}access_policies/"), page(json!([]))).await; // an administrator
         assert_eq!(confirm(&mut app, &mut rx).await[5..], shared);
+
+        let mut caps = Capabilities::default();
+        caps.versions.insert("core".into(), "3.126.0".into());
+        app.conn.as_mut().unwrap().caps = Arc::new(caps);
+        let lines = confirm(&mut app, &mut rx).await;
+        assert_eq!(lines[6], "keep those files: Pulp deletes only the files of units that no other repository has.");
+        assert_eq!(lines[7..], shared[2..], "it still names them");
     }
 
     /// pulpcore 3.123 repairs every artifact of the domain for a version without content: such a version is refused.
